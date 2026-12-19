@@ -22,6 +22,9 @@
  * one; a player started from a terminal has none, and the portal refuses with
  * org.freedesktop.portal.Error.NotAllowed ("An app id is required"). That is a
  * normal outcome, reported as "unavailable" on the pipe - never an error exit.
+ * An adapter that knows its player's desktop-file id passes --app-id, and the
+ * helper registers it through org.freedesktop.host.portal.Registry first, so
+ * the key binds however the player was started.
  *
  * Every D-Bus call is asynchronous: a synchronous call from a signal callback
  * would block the very main context that must dispatch its reply.
@@ -45,6 +48,7 @@
 #define LX_PORTAL_SHORTCUTS "org.freedesktop.portal.GlobalShortcuts"
 #define LX_PORTAL_REQUEST "org.freedesktop.portal.Request"
 #define LX_PORTAL_SESSION "org.freedesktop.portal.Session"
+#define LX_PORTAL_REGISTRY "org.freedesktop.host.portal.Registry"
 #define LX_SHORTCUT_ID "toggle"
 #define LX_DEFAULT_DESCRIPTION "Toggle desktop lyrics"
 #define LX_TOKEN_SIZE 64
@@ -64,6 +68,8 @@ typedef struct {
   GDBusConnection* connection;
   char* accelerator;
   char* description;
+  /* Host app id to register before CreateSession (empty = rely on the cgroup). */
+  char* app_id;
   char session_token[LX_TOKEN_SIZE];
   char create_token[LX_TOKEN_SIZE];
   char bind_token[LX_TOKEN_SIZE];
@@ -445,6 +451,42 @@ static void create_session(LxHotkey* app)
                          G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_create_called, app);
 }
 
+/* ------------------------------------------------------ portal: Registry */
+
+static void on_registered(GObject* source, GAsyncResult* result, gpointer userdata)
+{
+  (void)source;
+  LxHotkey* app = userdata;
+  GError* error = NULL;
+  GVariant* reply =
+    g_dbus_connection_call_finish(G_DBUS_CONNECTION(app->connection), result, &error);
+  if (reply) {
+    g_variant_unref(reply);
+  } else {
+    /* Not fatal: an older portal has no Registry, and a player already started
+     * in an app scope has its id from the cgroup. CreateSession decides. */
+    GError* copy = g_error_copy(error);
+    g_dbus_error_strip_remote_error(copy);
+    fprintf(stderr, "lx-lyrics-hotkey: could not register app id '%s': %s\n", app->app_id,
+            copy->message);
+    g_error_free(copy);
+    g_clear_error(&error);
+  }
+  create_session(app);
+}
+
+/* A host (unsandboxed) app started outside a systemd app scope - from a
+ * terminal, autostart or a crash restart - has no app id, and the portal then
+ * refuses CreateSession with "An app id is required". The host Registry
+ * (xdg-desktop-portal >= 1.19.1) lets the connection name itself; it must be
+ * the connection's first portal call. */
+static void register_app_id(LxHotkey* app)
+{
+  g_dbus_connection_call(app->connection, LX_PORTAL_BUS, LX_PORTAL_PATH, LX_PORTAL_REGISTRY,
+                         "Register", g_variant_new("(sa{sv})", app->app_id, NULL), NULL,
+                         G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_registered, app);
+}
+
 /* ------------------------------------------------------------- connection */
 
 static void on_bus(GObject* source, GAsyncResult* result, gpointer userdata)
@@ -464,7 +506,11 @@ static void on_bus(GObject* source, GAsyncResult* result, gpointer userdata)
   g_dbus_connection_signal_subscribe(connection, LX_PORTAL_BUS, LX_PORTAL_SHORTCUTS, "Activated",
                                      LX_PORTAL_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_activated,
                                      app, NULL);
-  create_session(app);
+  if (app->app_id[0]) {
+    register_app_id(app);
+  } else {
+    create_session(app);
+  }
 }
 
 /* ------------------------------------------------------------------ main */
@@ -472,10 +518,13 @@ static void on_bus(GObject* source, GAsyncResult* result, gpointer userdata)
 static void usage(FILE* stream)
 {
   fprintf(stream, "usage: lx-lyrics-hotkey --pipe-fd N [--accelerator STR] [--description STR]\n"
+                  "                        [--app-id ID]\n"
                   "\n"
                   "  --pipe-fd N        write the helper's event lines to descriptor N (required)\n"
                   "  --accelerator STR  preferred trigger, e.g. CTRL+ALT+l\n"
-                  "  --description STR  shortcut description shown by the desktop\n");
+                  "  --description STR  shortcut description shown by the desktop\n"
+                  "  --app-id ID        register this host app id with the portal first\n"
+                  "                     (the player's desktop-file id, e.g. org.fooyin.fooyin)\n");
 }
 
 int main(int argc, char** argv)
@@ -486,6 +535,7 @@ int main(int argc, char** argv)
   int pipe_fd = -1;
   const char* accelerator = NULL;
   const char* description = LX_DEFAULT_DESCRIPTION;
+  const char* app_id = NULL;
 
   for (int i = 1; i < argc; i++) {
     const char* arg = argv[i];
@@ -539,6 +589,19 @@ int main(int argc, char** argv)
       description = value;
       continue;
     }
+    if (name_len == 8 && strncmp(arg, "--app-id", 8) == 0) {
+      if (equals) {
+        value = equals + 1;
+      } else if (i + 1 < argc) {
+        value = argv[++i];
+      }
+      if (!value) {
+        usage(stderr);
+        return 2;
+      }
+      app_id = value;
+      continue;
+    }
     if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
       usage(stdout);
       return 0;
@@ -560,6 +623,7 @@ int main(int argc, char** argv)
     .connection = NULL,
     .accelerator = g_strdup(accelerator ? accelerator : ""),
     .description = g_strdup(description && description[0] ? description : LX_DEFAULT_DESCRIPTION),
+    .app_id = g_strdup(app_id ? app_id : ""),
     .session_handle = NULL,
     .finished = false,
     .timeout_source = 0,
@@ -579,6 +643,7 @@ int main(int argc, char** argv)
   g_main_loop_unref(app.loop);
   g_free(app.accelerator);
   g_free(app.description);
+  g_free(app.app_id);
   g_free(app.session_handle);
   if (app.connection) {
     g_object_unref(app.connection);

@@ -49,7 +49,7 @@ LxLyricsSettingsDialog::LxLyricsSettingsDialog(Fooyin::SettingsManager* settings
           });
   connect(m_openSettingsButton, &QPushButton::clicked, this,
           [openSettings = std::move(openSettings)] {
-            // Guard null: the app is not running when the callback is a no-op.
+            // Guard null; the callback starts the lyrics window when it is not running.
             if (openSettings) {
               openSettings();
             }

@@ -138,10 +138,17 @@ std::unique_ptr<Fooyin::PluginSettingsProvider> LxLyricsPlugin::settingsProvider
   // dereferences it. The callback dereferences m_feedWriter at click time,
   // which is safe because startDesktopLyrics() creates the writer before any
   // app exists and it outlives every child (stopDesktopLyrics() only stops the
-  // child); sendOpenSettings() is itself a no-op while no child runs.
+  // child). With no lyrics window the button first turns the desktop lyrics on
+  // through the View-menu action (the single session switch): sending to an
+  // absent app was a silent no-op, so the button did nothing exactly when the
+  // window was hidden. spawn() is synchronous and the pipe buffers the line,
+  // so open_settings follows the hello as soon as the app reads its feed.
   qInfo() << "[LX Lyrics] config provider created for the Plugins page's Configure button";
   return std::make_unique<LxLyricsPluginSettingsProvider>(m_settingsManager, [this] {
-    if (m_feedWriter != nullptr) {
+    if ((m_feedWriter == nullptr || !m_feedWriter->isRunning()) && m_toggleAction != nullptr) {
+      m_toggleAction->setChecked(true);
+    }
+    if (m_feedWriter != nullptr && m_feedWriter->isRunning()) {
       m_feedWriter->sendOpenSettings();
     }
   });
@@ -486,6 +493,10 @@ void LxLyricsPlugin::startHotkey()
   const lx_hotkey_config_t config = {
     .helper_path = helperPath.constData(),
     .accelerator = accelerator.isEmpty() ? nullptr : accelerator.constData(),
+    // Fooyin's desktop-file id. Without it a Fooyin started outside a systemd
+    // app scope (terminal, autostart) gets "An app id is required" from the
+    // portal and the shortcut never binds.
+    .app_id = "org.fooyin.fooyin",
     .on_toggle = onHotkeyToggle,
     .on_status = onHotkeyStatus,
     .userdata = this,

@@ -104,6 +104,7 @@ static void test_spawn_and_delivery(const char* dir)
   const lx_hotkey_config_t config = {
     .helper_path = script,
     .accelerator = "CTRL+ALT+l",
+    .app_id = "org.fooyin.fooyin",
     .on_toggle = on_toggle,
     .on_status = on_status,
   };
@@ -122,6 +123,7 @@ static void test_spawn_and_delivery(const char* dir)
   CHECK(atomic_load(&toggles) == 2);
   CHECK(strstr(history, "--pipe-fd 3") != NULL);
   CHECK(strstr(history, "--accelerator CTRL+ALT+l") != NULL);
+  CHECK(strstr(history, "--app-id org.fooyin.fooyin") != NULL);
   CHECK(strstr(history, "ready CTRL+ALT+l") != NULL);
   CHECK(strstr(history, "toggle now") != NULL);
   CHECK(strstr(history, "toggle\n") == NULL); /* the exact toggles never reach on_status */

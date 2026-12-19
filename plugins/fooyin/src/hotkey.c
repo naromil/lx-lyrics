@@ -161,7 +161,7 @@ lx_hotkey_t* lx_hotkey_start(const lx_hotkey_config_t* config)
    * the write end as fd 3 and closes its inherited copy. */
   fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
 
-  const char* argv[6];
+  const char* argv[8];
   int argc = 0;
   argv[argc++] = config->helper_path;
   argv[argc++] = "--pipe-fd";
@@ -169,6 +169,10 @@ lx_hotkey_t* lx_hotkey_start(const lx_hotkey_config_t* config)
   if (config->accelerator && config->accelerator[0] != '\0') {
     argv[argc++] = "--accelerator";
     argv[argc++] = config->accelerator;
+  }
+  if (config->app_id && config->app_id[0] != '\0') {
+    argv[argc++] = "--app-id";
+    argv[argc++] = config->app_id;
   }
   argv[argc] = NULL;
 

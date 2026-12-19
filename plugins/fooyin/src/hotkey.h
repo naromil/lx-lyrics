@@ -30,6 +30,7 @@ typedef void (*lx_hotkey_status_fn)(const char* line, void* userdata);
 typedef struct {
   const char* helper_path; /* absolute path of the lx-lyrics-hotkey binary */
   const char* accelerator; /* NULL/empty: the helper's own default */
+  const char* app_id;      /* NULL/empty: no --app-id (the portal reads the cgroup) */
   lx_hotkey_toggle_fn on_toggle;
   lx_hotkey_status_fn on_status;
   void* userdata;
