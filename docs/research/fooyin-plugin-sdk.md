@@ -5,7 +5,7 @@ Condensed from the research delegation `content-coffee-reindeer` (2026-08-02), c
 ## 1. Plugin model and registration
 
 - Plugins are Qt `MODULE` shared libraries loaded with `QPluginLoader`. The plugin class subclasses `QObject` and implements one or more abstract interfaces, declared with `Q_PLUGIN_METADATA` + `Q_INTERFACES`.
-- `Fooyin::Plugin` (IID `org.fooyin.fooyin.plugin/1.0`) — required base; single `virtual void shutdown()` hook called just before fooyin closes.
+- `Fooyin::Plugin` (IID `FOOYIN_PLUGIN_IID`: `org.fooyin.fooyin.plugin/1.0` in 0.11, `org.fooyin.fooyin.plugin/2` by 0.15.1; Fooyin refuses a mismatch as "an incompatible version of the fooyin plugin API", so use the macro, never a literal) — required base; single `virtual void shutdown()` hook called just before fooyin closes.
 - `Fooyin::CorePlugin` (IID `org.fooyin.fooyin.plugin.core`) — `initialise(const CorePluginContext&)`, called after core init; gives playback/settings/engine access.
 - `Fooyin::GuiPlugin` (IID `org.fooyin.fooyin.plugin.gui`) — `initialise(const GuiPluginContext&)`, called after core plugins; gives widgets/actions/themes.
 - A widget plugin that needs playback state implements all three (`QObject + Plugin + CorePlugin + GuiPlugin`), exactly like the built-in lyrics plugin.

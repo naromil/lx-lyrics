@@ -37,7 +37,7 @@ class LxLyricsPlugin : public QObject,
                        public Fooyin::GuiPlugin,
                        public Fooyin::PluginConfigGuiPlugin {
   Q_OBJECT
-  Q_PLUGIN_METADATA(IID "org.fooyin.fooyin.plugin/1.0" FILE "lxlyrics.json")
+  Q_PLUGIN_METADATA(IID FOOYIN_PLUGIN_IID FILE "lxlyrics.json")
   Q_INTERFACES(Fooyin::Plugin Fooyin::CorePlugin Fooyin::GuiPlugin Fooyin::PluginConfigGuiPlugin)
 
 public:
