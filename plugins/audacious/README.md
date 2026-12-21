@@ -1,18 +1,9 @@
 # lx-lyrics Audacious adapter
 
-A headless [Audacious](https://audacious-media-player.org/) general plugin (`lxlyrics.so`) that
-owns the desktop-lyrics session: it spawns the standalone **lx-lyrics** display as its direct child
-and feeds it the player state over the **protocol v2 stdin/stdout player feed**
-(`../../docs/protocol.md`). The plugin never reads lyrics — the app owns acquisition (sidecar `.lrc` +
-embedded tags), parsing and rendering.
-
-Closing the lyric window sends `close_requested`; the adapter ends the session, the app exits on
-stdin EOF, and the plugin stays **enabled but idle** — the Plugins page still reads on. The lyrics
-window is its own switch: the settings page's **Show or hide the lyrics window** button starts or
-stops it without touching the plugin's enable state, and nothing is respawned on its own. A global
-shortcut (default **Ctrl+Alt+L**) drives the same switch from any application; it comes from the
-XDG desktop portal through the `lx-lyrics-hotkey` helper, because libaudcore has no hotkey API
-(see *Global shortcut*).
+A thin [Audacious](https://audacious-media-player.org/) general plugin (`lxlyrics.so`) that connects
+the player to the **LX Lyrics** app over the **protocol v2 stdin/stdout player feed**
+(`../../docs/protocol.md`). It has no settings page, menu item or shortcut of its own, and it never
+reads lyrics: the app owns all of that.
 
 ## Requirements
 
@@ -29,18 +20,12 @@ XDG desktop portal through the `lx-lyrics-hotkey` helper, because libaudcore has
     and `pkg-config audacious` names the prefix (`audacious_include_dir`, its `audacious.pc`).
 - **libaudcore**: the module links `-laudcore`, exactly like upstream's plugins do through their
   `audacious_dep` (`audacious-plugins/src/songchange/meson.build`). Nothing else: **no libaudgui,
-  no libaudqt, no GTK/Qt** — the plugin has no window and no menu item, and its one preferences
-  page is plain declarative data (`PreferencesWidget`/`PluginPreferences`) that the host's own
-  frontend renders (see *Configuration*).
+  no libaudqt, no GTK/Qt** — the plugin has no window, menu item or preferences page.
 - **C++17** for the glue and **C11** for the transport: libaudcore's plugin API is a C++ class
   hierarchy (`plugin.h:119` `class LIBAUDCORE_PUBLIC Plugin`, `:498`
   `class LIBAUDCORE_PUBLIC GeneralPlugin`), and upstream builds with `cpp_std=gnu++17`
-  (`meson.build:6`); `src/hotkey.c` uses C11 `<stdatomic.h>`.
+  (`meson.build:6`).
 - `lx-lyrics-app` installed (e.g. by `../../tools/install.sh`), findable on `$PATH`.
-- Optional, for the global shortcut: `lx-lyrics-hotkey` next to the app (installed by the same
-  script) and a desktop portal implementing `org.freedesktop.portal.GlobalShortcuts` (KDE Plasma 6
-  here; GNOME has the interface too). The helper is built only when `gio-2.0` is present; without it
-  the app and this plugin keep working and the adapter logs that the shortcut is unavailable.
 
 ## Build
 
@@ -50,22 +35,21 @@ CMake (headers via pkg-config, or an explicit include dir):
 cmake -B build -G Ninja                                        # pkg-config audacious
 cmake -B build -G Ninja -DAUDACIOUS_INCLUDE_DIR=/path/to/include
 cmake --build build          # -> build/lxlyrics.so
-ctest --test-dir build       # hermetic feed + state-machine + hotkey-transport tests
+ctest --test-dir build       # hermetic feed tests
 ```
 
 A bare `cmake` configures **Debug** (the same default the app project uses); pass
 `-DCMAKE_BUILD_TYPE=Release` for the plugin you install. The configure step **requires** the
 Audacious headers — a bare `cmake -B build -G Ninja` FATAL_ERRORs when they are missing — while the
-`feed_test` target builds only `feed.c` + `json.c`, `session_test` only `session.c` and
-`hotkey_test` only `hotkey.c`, so `ctest` runs with no Audacious installed.
+`feed_test` target builds only `feed.c` + `json.c`, so `ctest` runs with no Audacious installed.
 
-Or directly, with the same six sources:
+Or directly, with the same four sources:
 
 ```sh
 INC=$(pkg-config --variable=audacious_include_dir audacious)   # or a checkout's src/
-cc  -std=c11  -fPIC -O2 -I"$INC" -Isrc -c src/feed.c src/hotkey.c src/json.c src/session.c
+cc  -std=c11  -fPIC -O2 -I"$INC" -Isrc -c src/feed.c src/json.c
 c++ -std=gnu++17 -fPIC -O2 -I"$INC" -Isrc -c src/plugin.cc src/spectrum.cc
-c++ -shared -o lxlyrics.so feed.o hotkey.o json.o session.o plugin.o spectrum.o $(pkg-config --libs audacious) -lpthread -lm
+c++ -shared -o lxlyrics.so feed.o json.o plugin.o spectrum.o $(pkg-config --libs audacious) -lpthread -lm
 ```
 
 The module name matters: the loader looks up `aud_plugin_instance` inside every scanned file
@@ -102,149 +86,25 @@ non-zero.
 ## Use
 
 1. Open the Settings dialog's Plugins page — **File → Settings... → Plugins** (Qt) or **File →
-   Settings → Plugins** (GTK); `Ctrl+P` opens the dialog — and enable **LX Lyrics**. Audacious
+   Settings → Plugins** (GTK); `Ctrl+P` opens the dialog — and enable **LX Lyrics**, once. Audacious
    starts every enabled general plugin at every player start and calls its `init()`/`cleanup()` on
    enable/disable (`plugin-init.cc:31-43`, `:160-176`, `:285-308`, reached from `aud_run()` at
-   `runtime.cc:339-357`). Enabling the plugin is *not* the same as showing the window: `init()`
-   restores a visible session only when `remember_state` says so, and the settings page's **Show or
-   hide the lyrics window** button is the explicit switch from then on. The plugin adds no menu
-   item — the host's Plugins page enables/disables the *adapter*, while the window has its own
-   switch on the settings page (see *Configuration*). The row's separate information icon opens the
-   plugin's own *About* text.
-2. Start playback: a visible session shows the current track immediately (the full `set_info` +
-   state snapshot is pushed right after the spawn, protocol §3/§5). A hidden session attaches no
-   playback hooks, so playback events cannot spawn it.
-3. Closing the lyric window ends the session: the app exits on stdin EOF, the plugin stays enabled
-   and idle, and the Plugins page still reads on (§4). Press **Show or hide the lyrics window** to
-   bring it back; nothing respawns on its own.
-4. If `lx-lyrics-app` cannot be found, or the app dies or breaks the protocol, the plugin logs it
-   loudly and drops to enabled-but-idle rather than claiming a session that does not exist (§7).
-   Nothing is respawned automatically; press the toggle (or restart the player) to retry.
+   `runtime.cc:339-357`).
+2. Play something. The lyrics window follows whichever player started playing last, and everything about it is the
+   app's: show or hide it with the global shortcut (`Ctrl+Alt+L` unless the desktop assigned another),
+   its close button or the tray icon, and find the settings in the tray icon's menu.
+
+The plugin is connected for as long as it is enabled. If the app refuses the connection (a protocol
+error) or cannot be started, the plugin logs it and stays idle until it is enabled again or Audacious
+restarts; it never retries into the same error.
 
 ## Configuration
 
-The plugin's settings page is its 4th `PluginInfo` field — a declarative
-`const PluginPreferences*` (libaudcore's `preferences.h`) that both frontends build with no toolkit
-code here: two `WidgetLabel`s (neither frontend wraps a label and the window grows to its widest
-line, so they carry their own line breaks, capped at 64 characters by a `static_assert`), two `WidgetEntry`s — `WidgetString("lx-lyrics", "app_path")` and
-`WidgetString("lx-lyrics", "hotkey")` — one `WidgetCheck("Remember the desktop lyrics state from
-the last session", WidgetBool("lx-lyrics", "remember_state"))`, and two `WidgetButton`s — **Open
-lyrics settings** and **Show or hide the lyrics window**. The entries write their keys as the user
-types (`WidgetConfig::set_string()` → `aud_set_str()`); `app_path` is what `resolve_app_path()`
-reads, an empty value being the documented "search `$PATH`" state, while `hotkey` is only the
-preferred trigger (see *Global shortcut*). The checkbox
-is the same kind of binding over `aud_get_bool()` / `aud_set_bool()` (`preferences.cc:25-48`), and
-the plugin registers `remember_state=TRUE` as the section default at `init()`
-(`aud_config_set_defaults()`, read back through `aud_get_str()`'s defaults fallback at
-`config.cc:402-412`), so the box reads checked on an untouched config.
+One key in `$XDG_CONFIG_HOME/audacious/config`, written by `../../tools/install.sh`:
 
-What the checkbox means here (it mirrors Fooyin's `LxLyrics/RememberState`, and this is the one
-place the host's model differs): it decides whether the **lyrics window** is restored at the next
-player start — not whether the plugin is enabled. What identifies that restore is the interface,
-which the host starts *after* the general plugins — `start_plugins_two()` runs Vis, General, Iface
-in that order (`plugin-init.cc:205-210`) — so no interface is current in that one `init()`, while
-the Plugins page (and `audtool`, and D-Bus) can only ever enable LX Lyrics with one already
-running. A session the user asks for is therefore never gated, not even the very first click after
-a start in which the plugin was disabled.
-
-- **Checked** (the default): the window comes back at the next player start only if it was showing
-  when the last session ended. The plugin records that itself in `[lx-lyrics] window_showing` on
-  every show, hide, toggle and window close; quitting the player with the window up leaves it
-  showing, and a start that could not spawn changes nothing. The plugin is enabled either way.
-- **Unchecked**: the restore starts the plugin **enabled with the window hidden** — nothing is
-  spawned, the Plugins page still reads on, and the settings page's toggle brings the window back
-  whenever the user wants it. This is a hidden window, not a disabled plugin: the adapter keeps
-  running and the window does not come back on its own (not after a clean exit, and not after a run
-  that was killed outright — the next start is simply hidden again). The user brings it back with
-  the settings page's **Show or hide the lyrics window** button.
-
-A `--headless` run starts no interface at all, so there is nothing to tell the restore apart by
-there: the check is skipped (`aud_get_headless_mode()`) and the box has no effect.
-
-The **Show or hide the lyrics window** button is the adapter's own session switch. It calls
-`lx_session_toggle()`: showing resolves the app path and spawns the same feed as the restore (with
-the initial snapshot), hiding closes the app's stdin and joins/reaps it; a second click toggles
-back. Playback events never respawn a hidden window because the hooks are attached only while a
-session is showing. A show that cannot spawn (the app is missing) logs the failure and leaves the
-state hidden. (The same switch is reachable from any application through the global shortcut; see
-*Global shortcut*.)
-
-The **Open lyrics settings** button is the route to the app's **own** settings: the app owns its 37
-config keys and renders them in its dialog, so the page does not duplicate them — it sends
-`{"v":2,"action":"open_settings"}` (protocol §5) instead, the same call the host makes from the
-feed, leaving the dialog (Ctrl+, / control-bar gear) to the app. `WidgetButton` carries the callback
-declaratively (`WidgetVButton{...}`, `preferences.h:299`; upstream uses it the same way for
-"Restart in GTK mode"), and both frontends invoke it on click — Qt through a `QPushButton`
-(`ButtonWidget` → `clicked` → `data.button.callback`, `libaudqt/prefs-widget-qt.cc:55-63`), the
-libaudgui frontends (GTK and Audacious' skins interface, which delegates its Preferences window to
-`audgui_show_prefs_window()`, `skins/plugin.cc:84-85`) through
-`audgui_button_new(label, icon, callback)` (`libaudgui/prefs-widget.cc:544-547`,
-`libaudgui/util.cc:161-176`; a null icon yields a plain text button). Both callbacks run on the
-program's main thread, where the session state lives; the open-settings callback is a no-op while
-no session is running, and the toggle is a no-op only before the state machine exists.
-
-The row also carries an **information button**: `PluginInfo.about` is the non-null text that gates
-it (`aud_plugin_has_about()` is literally `about != nullptr`), painted as a "dialog-information"
-icon in the About column by the Qt model (`prefs-pluginlist-model.cc:159-163`, click →
-`audqt::plugin_about()`, `prefs-plugin.cc:41-61`) and added as an `_About` button by the GTK/skins
-view (`plugin-view.cc:202-207`, `:243-247`). Both open a plain message dialog titled *About LX
-Lyrics* with that text, which is why it is written as plain text (`plugin.cc`'s `lx_about`).
-
-Both frontends offer the page only while the plugin is **enabled** —
-`aud_plugin_has_configure()` is literally `(bool)info.prefs`, and the UI additionally requires the
-plugin's enable state:
-
-- **Qt** — **File → Settings... → Plugins →** the gear icon on the **LX Lyrics** row;
-- **GTK** (and the skins interface's Preferences window) — **File → Settings → Plugins →** select
-  the **LX Lyrics** row → the **Settings** button.
-
-The host's Plugins page stays the enable/disable control; the settings page edits the app path and
-the restore policy, never the app's own keys.
-
-The keys themselves, in `$XDG_CONFIG_HOME/audacious/config` (`config.cc:259`, INI sections at
-`config.cc:245`):
-
-| Section / key | Default | Meaning |
+| Key | Default | Meaning |
 |---|---|---|
 | `[lx-lyrics] app_path` | *(empty)* | Path to `lx-lyrics-app`; empty means "search `$PATH`". |
-| `[lx-lyrics] hotkey` | `CTRL+ALT+l` | Preferred global-shortcut trigger passed to the helper at the next player start. The desktop owns the real binding and re-binds it in its own shortcut settings. |
-| `[lx-lyrics] hotkey_helper` | *(empty)* | Path to `lx-lyrics-hotkey`; empty means "next to the resolved app, then `$PATH`". |
-| `[lx-lyrics] remember_state` | `TRUE` | Restore the lyrics window's last state at the next player run; `FALSE` always starts the plugin enabled with the window hidden. Either way the plugin is enabled and the settings-page toggle can show the window. |
-| `[lx-lyrics] window_showing` | `TRUE` | Written by the plugin, not a preference: whether the window was showing when the last session ended. Read only when `remember_state` is on. |
-
-## Global shortcut
-
-libaudcore has no hotkey API, so the key never passes through the host. The plugin spawns
-`lx-lyrics-hotkey` (built from `../../lyrics-app/src/hotkey/`, installed next to `lx-lyrics-app`) and
-speaks a private one-line protocol with it over fd 3: `ready <trigger>` once the binding exists,
-`unavailable <reason>` when it does not, and `toggle` for every key press. The adapter treats
-`toggle` exactly like the settings page's button — `lx_session_toggle()` on the player's main thread
-— so it opens a hidden window, closes a showing one, and needs no session to start one.
-
-The helper holds the key through the XDG desktop portal
-(`org.freedesktop.portal.GlobalShortcuts`): `CreateSession`, then `BindShortcuts` with
-`[lx-lyrics] hotkey` as the `preferred_trigger`. The portal decides the real binding and reports it
-back (KDE normalises `CTRL+ALT+l` to `Ctrl+Alt+L`); the adapter logs `lx-lyrics: global shortcut
-bound to <trigger>`.
-
-**The app id comes from the systemd user unit.** The portal accepts a shortcut only for a caller
-whose unit is named `app-<app-id>@<uuid>.service`. A player started from the KDE launcher has one,
-so the shortcut is associated with the player's own app id. A player started from a terminal has no
-unit name, and the portal answers `org.freedesktop.portal.Error.NotAllowed: An app id is required`;
-the helper reports `unavailable ...` on the pipe, exits 0, and the adapter logs it once. That is a
-normal outcome, not a failure — everything except the shortcut still works, and the settings-page
-toggle remains.
-
-**Re-binding.** The entry on the settings page is only the *preferred* trigger offered at the next
-player start. The binding belongs to the desktop: open **System Settings → Shortcuts** (KDE), find
-the player under its own application group, and change or clear the key there. A combination that is
-already taken is normally reassigned by the desktop, which is why the helper reports the trigger it
-actually got — but `xdg-desktop-portal-kde` 6.8 can also fail to build its own "shortcut is already
-in use" message and then send **no answer at all** (journal: `0 instead of 1 arguments to message
-"Shortcut '%1' is alr..."`). The helper therefore treats a request the desktop leaves unanswered for
-10 s (`LX_PORTAL_TIMEOUT_S`) as `unavailable the desktop did not answer the shortcut request`, logs
-it once, and exits 0, so nothing hangs. The binding follows the helper process and is re-established
-on the next player start.
 
 ## How the session works
 
@@ -262,7 +122,7 @@ on the next player start.
   request as the §4/§7 violation it is rather than ignoring it, since a broken app would otherwise
   wait for a frame forever. Any other *well-formed* v2 violation is a protocol error too (§7): a
   missing/unsupported `v`, an unknown action or a line over 1 MiB is logged loudly and ends the
-  session — the app's stdin is closed so it quits on EOF, the session drops to hidden and the
+  session — the app's stdin is closed so it quits on EOF, the
   plugin stays enabled and idle, and nothing is respawned. Every write end is non-blocking with a
   bounded wait, so a stalled app can never wedge Audacious, and `SIGPIPE` is blocked around writes
   instead of being ignored process-wide. The feed object is reference-counted
@@ -279,8 +139,6 @@ on the next player start.
   | `"playback seek"` (`playback.cc:268`, and the A-B/repeat loop at `:326`) | `set_play(ms)`, plus `set_pause` when the player is paused |
   | `"tuple change"` (`playback.cc:146`) | a fresh `set_info` for the playing track |
   | (spawn, §3) | `set_info` + state snapshot right after `hello` |
-  | the settings page's **Show or hide the lyrics window** button | no feed line: starts or stops the session (start pushes the snapshot above) |
-  | the settings page's **Open lyrics settings** button | `open_settings` (no session → no-op) |
 
   A seek needs no heuristic: Audacious reports the event (`playback.cc:268`), unlike Rhythmbox. The
   seek is sent as `set_play` + `set_pause` while paused, because the app resumes its lyric timer on
@@ -299,9 +157,6 @@ on the next player start.
   The session-end notifications from the reader thread hop back to the main thread through a
   `QueuedFunc` (`mainloop.h:29-45`), the host's own cross-thread mechanism — `event_queue()` is
   built on it (`eventqueue.cc:77`) and its registry is mutex-guarded (`mainloop.cc:39-45`).
-  The state machine itself (`src/session.c`) is main-thread only: `init()`, the settings-page
-  callbacks and the queued session-end handler all run there, and it never touches the feed from
-  another thread.
 - **`path`** is the playing entry's URI converted with `uri_to_filename(uri, false)`
   (`audstrings.h:95`), which yields the local path for a `file://` URI and *nothing* for any other
   scheme (`audstrings.cc:622-631`) — exactly the `""` of protocol §6 for a stream or a CD track.
@@ -351,19 +206,6 @@ cmake -B build -G Ninja -DAUDACIOUS_INCLUDE_DIR=/path/to/include && cmake --buil
 ctest --test-dir build --output-on-failure
 ```
 
-`tests/session_test.c` is the state-machine suite: a fake `start`/`stop` pair counts calls and
-asserts `show()` spawns exactly once, `hide()` stops exactly once, `toggle()` alternates and returns
-the new state, `app_ended()` records its reason and drops to hidden, a refused start leaves the
-state hidden, and `free()` stops a session that is still showing. It compiles `session.c` alone and
-includes the same dictated `session.h`, so it needs no host headers either.
-
-`tests/hotkey_test.c` covers the helper transport with `/bin/sh` stand-ins: the child receives the
-pipe on fd 3 and the expected `--pipe-fd 3` / `--accelerator …` argv, complete lines arrive
-verbatim, only the exact line `toggle` calls the toggle callback (a `toggle now` line is a status
-line), a helper that exits on its own ends the reader without spinning, `stop()` terminates and
-reaps a helper that never wrote, is idempotent, and a missing or non-executable helper is refused
-instead of crashing. It compiles `hotkey.c` alone; no GLib, player or display server is involved.
-
 The concurrency case is worth running under sanitizers:
 `-DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"` plus the matching
 `CMAKE_EXE_LINKER_FLAGS`/`CMAKE_SHARED_LINKER_FLAGS`; it reports a heap-use-after-free if a session
@@ -371,90 +213,11 @@ object is freed while a writer still holds a reference to it.
 
 ## Live end-to-end
 
-The normal check needs an Audacious ≥ 4.6.1 with the plugin installed (`command -v audacious`),
-`lx-lyrics-app` on `$PATH`, and a track with lyrics:
-
-1. Start Audacious, **File → Settings... → Plugins → LX Lyrics** on, then play a track. The lyric
-   window appears and follows the track, seeks/pauses/stops follow the player, and the visualizer moves
-   when `desktopLyric.audioVisualization` is enabled in the app.
-2. The app's own log lines arrive on Audacious' stderr (`feed: connected to "audacious"
-   spectrum: true`, `feed: track "…"`), because the child's stderr is inherited.
-3. Open the LX Lyrics row's settings page (**File → Settings... → Plugins → General →** the gear
-   icon on **LX Lyrics**) — it holds the app path, the **Remember the desktop lyrics state from the
-   last session** checkbox, **Open lyrics settings** (raises the running app's own *Desktop Lyric
-   Settings* dialog, `open_settings` on the wire; a silent no-op with no session) and **Show or hide
-   the lyrics window** (the explicit session switch). The row's separate information icon opens
-   *About LX Lyrics* with the plugin text (`PluginInfo.about`).
-4. Hide the lyric window (or uncheck that checkbox) and quit the player: the next start keeps the
-   plugin enabled but begins with the window hidden — the log says `lx-lyrics: not restoring the
-   lyrics window (remember_state is off, or the window was hidden last time); the plugin stays
-   enabled and idle`, and no child is spawned. Press **Show or hide the lyrics window** and the session starts; the toggle is never
-   gated by `remember_state` (see *Configuration*).
-5. Close the lyric window: the adapter logs `lx-lyrics: the lyrics window is no longer showing (the
-   lyric window was closed)`, but the plugin stays **enabled and idle** — the Plugins page still
-   reads on, and no window comes back until the toggle or the shortcut, not even at the next player
-   start.
-6. With the plugin enabled (the window may be hidden), press the global shortcut: the window appears
-   or disappears. A player started from the KDE launcher logs `lx-lyrics: global shortcut bound to
-   Ctrl+Alt+L`; one started from a terminal logs `lx-lyrics: global shortcut unavailable (An app id
-   is required)` and has no key (see *Global shortcut*).
-
-Without touching the system installation (no root) the same thing can be driven end to end: copy
-`/usr/bin/audacious` and `/usr/lib/audacious/` into a scratch prefix, drop `lxlyrics.so` into its
-`General/`, mark it enabled in an isolated `$XDG_CONFIG_HOME/audacious/plugin-registry`
-(`format 11` + the plugin block with `enabled 1`, `plugin-registry.cc:42`/`:320-323`), and run it
-headless with a `$PATH` stub (or the real app) as `lx-lyrics-app`:
-
-```sh
-XDG_CONFIG_HOME=/tmp/aud-conf PATH=/tmp/aud-bin:$PATH QT_QPA_PLATFORM=offscreen \
-  timeout 30 /tmp/aud-prefix/bin/audacious --headless -q -p track.wav -V
-```
-
-That is how this adapter was verified: the stub logged
-`{"v":2,"action":"hello","host":"audacious","spectrum":true}`, the initial snapshot, `set_info`
-with the playing file's local path, `set_play`, nine `set_status` lines at ~500 ms with an
-advancing `played_time`, `set_stop` at the end of the track, then `EOF_SEEN` when the player shut
-down; 26 `get_analyser_data_array` requests were answered with 128-byte frames whose peak landed on
-the bands covering the 440 Hz test tone; with the **real** app as the child, the app logged
-`feed: connected to "audacious" spectrum: true` / `feed: track "…"` / `feed: host closed the pipe,
-exiting` and exited 0; and a stub that sent `close_requested` (or a `{"v":3,…}` violation) made the
-adapter log the reason, close the child's stdin, and leave its own plugin entry `enabled 1` — the
-idle state this round introduces — with no second spawn.
-
-Round 1 re-verified that idle behaviour through the scratch prefix: with the stub logging its argv
-and the `hello` line, the adapter logged `session started`, then `the lyrics window is no longer
-showing (the lyric window was closed)` (or `… (the app exited)`, or `… (the app violated the
-protocol)`) and stayed `enabled 1` with exactly one spawn. A GUI start (`-Q` under `xvfb-run`)
-with `[lx-lyrics] remember_state=FALSE` logged only `not restoring the lyrics window …; the plugin
-stays enabled and idle`, spawned nothing, and kept the registry entry enabled. The state machine's
-show/hide/toggle transitions are asserted hermetically by `session_test` (see *Tests*).
-
-The settings page was verified the same way, with the Qt frontend instead of `--headless` (a
-virtual display is enough: `QT_QPA_PLATFORM=xcb DISPLAY=:N … audacious -Q -m`): the **General → LX
-Lyrics** gear opened a *LX Lyrics Settings* window holding the label, the `Application:` entry, the
-**Remember the desktop lyrics state from the last session** checkbox and the **Open lyrics
-settings** button, and clicking the button made the real app open its *Desktop Lyric Settings*
-window — i.e. the same thing `open_settings` does from the feed. The **Show or hide the lyrics
-window** button is the same declarative `WidgetButton`; its show/hide/toggle transitions are
-asserted hermetically by `session_test`, and the spawn/stop work it triggers was exercised by the
-headless runs above. The row's information icon opened *About LX Lyrics* with the `lx_about` text,
-and the registry written for the plugin carries `about 1` (the host records
-`PluginInfo.about != nullptr`), which is what paints that icon.
-
-The remember-state checkbox was driven through the same GUI: on an untouched config it reads
-**checked** (`aud_config_set_defaults` registers `TRUE`). In round 1, with
-`[lx-lyrics] remember_state=FALSE` written into `audacious/config`, the next GUI start logged only
-`lx-lyrics: not restoring the lyrics window (remember_state is off); the plugin stays enabled and
-idle` — no session, no child, and the plugin's own registry entry still reads `enabled 1`. A session
-the user asks for (the settings-page toggle, or enabling the plugin by hand) is never gated: the
-restore check only matches the one `init()` that runs with no interface current yet.
-
-The last-state restore was verified against the real 4.6.2 player (a relocated scratch prefix under
-`xvfb-run`, stub app and helper, `SIGTERM` to quit), nine consecutive starts: an untouched config
-spawned the app; quitting with the window up brought it back; a `toggle` line hid it, wrote
-`window_showing=FALSE`, and the next two starts spawned nothing; another `toggle` showed it and the
-next start restored it; `close_requested` wrote `FALSE` and the next start spawned nothing. The same
-GUI opened the settings page at 376 px wide with the wrapped labels.
+1. Start Audacious, enable **LX Lyrics** on the Plugins page and play a track: the lyric window opens
+   on that track.
+2. Seek, pause, stop and change tracks; with the visualizer on in the app's settings, the bars move.
+3. `ps` shows one `lx-lyrics-app --player-feed` whose parent is Audacious. Quit Audacious: that process
+   is gone, and the window hides or moves on to another player.
 
 ## License
 

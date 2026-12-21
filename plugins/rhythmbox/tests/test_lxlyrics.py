@@ -9,6 +9,7 @@ the handful of Rhythmbox calls it makes around them — and about how a bad line
 pipe or a child that will not leave ends the session.
 """
 
+import configparser
 import contextlib
 import io
 import json
@@ -52,28 +53,18 @@ class _Env:
 
     def __init__(self):
         self.processes = []
-        self.helper_processes = []
-        self.helper_stream = None
         self.spawn_error = None
-        self.helper_spawn_error = None
         self.write_error = None
         self.close_error = None
         self.short_write = None
-        self.key_files = {}
         self.timeouts = []
 
     def reset(self):
         for process in self.processes:
             os.close(process.stdin.fd)
         self.processes.clear()
-        if self.helper_stream is not None and not self.helper_stream.closed:
-            self.helper_stream.close()
-        self.helper_processes.clear()
-        self.helper_stream = None
-        self.key_files.clear()
         self.timeouts.clear()
         self.spawn_error = None
-        self.helper_spawn_error = None
         self.write_error = None
         self.close_error = None
         self.short_write = None
@@ -90,41 +81,24 @@ def install_stubs():
     env = _Env()
 
     class KeyFile:
-        """GLib.KeyFile over a process-wide dict keyed by path."""
+        """The part of GLib.KeyFile the adapter reads with."""
 
         def __init__(self):
-            self.path = None
-            self.values = {}
+            self.parser = configparser.RawConfigParser()
 
         @classmethod
         def new(cls):
             return cls()
 
         def load_from_file(self, path, _flags):
-            if path not in env.key_files:
+            if not self.parser.read(path, encoding="utf-8"):
                 raise StubError("key file %s does not exist" % path)
-            self.path = path
-            self.values = dict(env.key_files[path])
-
-        def save_to_file(self, path):
-            self.path = path
-            env.key_files[path] = dict(self.values)
-
-        def set_boolean(self, group, key, value):
-            self.values[(group, key)] = bool(value)
-
-        def set_string(self, group, key, value):
-            self.values[(group, key)] = value
-
-        def get_boolean(self, group, key):
-            if (group, key) not in self.values:
-                raise StubError("no %s in group %s" % (key, group))
-            return bool(self.values[(group, key)])
 
         def get_string(self, group, key):
-            if (group, key) not in self.values:
-                raise StubError("no %s in group %s" % (key, group))
-            return str(self.values[(group, key)])
+            try:
+                return self.parser.get(group, key)
+            except configparser.Error as err:
+                raise StubError(str(err)) from err
 
     class Bytes:
         def __init__(self, data):
@@ -312,161 +286,10 @@ def install_stubs():
         def force_exit(self):
             self.killed = True
 
-    class SimpleAction:
-        def __init__(self, name, parameter_type, state=None, stateful=False):
-            self.name = name
-            self.parameter_type = parameter_type
-            self.state = state
-            self.stateful = stateful
-            self.enabled = True
-            self.handlers = []
-
-        @classmethod
-        def new(cls, name, parameter_type):
-            return cls(name, parameter_type)
-
-        @classmethod
-        def new_stateful(cls, name, parameter_type, state):
-            return cls(name, parameter_type, state, stateful=True)
-
-        def connect(self, signal, callback):
-            self.handlers.append((signal, callback))
-
-        def set_state(self, state):
-            # GLib: `g_simple_action_set_state: assertion 'state_type != NULL' failed`.
-            if not self.stateful:
-                raise AssertionError("set_state on a stateless action")
-            self.state = state
-
-        def set_enabled(self, enabled):
-            self.enabled = enabled
-
-        def activate(self):
-            """Simulate the user picking the menu item."""
-            for signal, callback in list(self.handlers):
-                if signal == "activate":
-                    callback(self, None)
-
-        def is_checked(self):
-            return self.state is not None and self.state.get_boolean()
-
-    class MenuItem:
-        def __init__(self, label, detailed_action):
-            self.label = label
-            self.detailed_action = detailed_action
-
-        @classmethod
-        def new(cls, label=None, detailed_action=None):
-            return cls(label, detailed_action)
-
-    class UnixInputStream:
-        """The helper's read end: one armed bounded read at a time, fed by the tests."""
-
-        def __init__(self, fd, close_fd):
-            self.fd = fd
-            self.close_fd = close_fd
-            self.callback = None
-            self.count = 0
-            self.result = None
-            self.closed = False
-
-        @classmethod
-        def new(cls, fd, close_fd):
-            stream = cls(fd, close_fd)
-            env.helper_stream = stream
-            return stream
-
-        def read_bytes_async(self, count, _priority, _cancellable, callback):
-            if self.callback is not None:
-                raise AssertionError("a second read was armed while one is outstanding")
-            self.callback = callback
-            self.count = count
-
-        def read_bytes_finish(self, _result):
-            return self.result
-
-        def feed_line(self, line):
-            self.feed_bytes(line.encode("utf-8") + b"\n")
-
-        def feed_eof(self):
-            self._deliver(Bytes(b""))
-
-        def feed_bytes(self, data):
-            if self.callback is None:
-                raise AssertionError("the helper wrote without a read armed")
-            while data:
-                take = min(len(data), self.count)
-                part, data = data[:take], data[take:]
-                self._deliver(Bytes(part))
-                if self.callback is None:
-                    return
-
-        def _deliver(self, result):
-            callback, self.callback = self.callback, None
-            if callback is None:
-                raise AssertionError("the helper wrote without a read armed")
-            self.result = result
-            callback(self, None)
-
-        def close(self):
-            self.closed = True
-            if self.close_fd:
-                os.close(self.fd)
-                self.close_fd = False
-
-    class HelperProcess:
-        """The spawned helper: the fake half of `Gio.Subprocess` for fd 3."""
-
-        def __init__(self, argv, taken_fds):
-            self.argv = list(argv)
-            self.taken_fds = list(taken_fds)
-            self.signals = []
-            self.killed = False
-            self.wait_callback = None
-
-        def send_signal(self, sig):
-            self.signals.append(sig)
-
-        def wait_async(self, _cancellable, callback):
-            self.wait_callback = callback
-
-        def feed_exit(self):
-            callback, self.wait_callback = self.wait_callback, None
-            if callback is not None:
-                callback(self, None)
-
-        def force_exit(self):
-            self.killed = True
-
-    class SubprocessLauncher:
-        """`Gio.SubprocessLauncher`: records the fd transfer and spawns a fake helper."""
-
-        def __init__(self, flags):
-            self.flags = flags
-            self.taken_fds = []
-
-        @classmethod
-        def new(cls, flags):
-            return cls(flags)
-
-        def take_fd(self, source_fd, target_fd):
-            self.taken_fds.append((source_fd, target_fd))
-
-        def spawnv(self, argv):
-            if env.helper_spawn_error is not None:
-                raise env.helper_spawn_error
-            process = HelperProcess(argv, self.taken_fds)
-            env.helper_processes.append(process)
-            return process
-
     Gio = types.SimpleNamespace(
         Subprocess=Subprocess,
-        SubprocessLauncher=SubprocessLauncher,
         SubprocessFlags=SubprocessFlags,
-        UnixInputStream=UnixInputStream,
         DataInputStream=types.SimpleNamespace(new=staticmethod(lambda stream: stream)),
-        SimpleAction=SimpleAction,
-        MenuItem=MenuItem,
         io_error_quark=staticmethod(lambda: 42),
         IOErrorEnum=types.SimpleNamespace(PENDING=20),
     )
@@ -484,70 +307,10 @@ def install_stubs():
         type_register=lambda cls: cls,
     )
 
-    class Widget:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-            self.handlers = {}
-            self.properties = {}
-
-        def connect(self, signal, callback):
-            self.handlers.setdefault(signal, []).append(callback)
-
-        def emit(self, signal, *args):
-            for callback in self.handlers.get(signal, []):
-                callback(self, *args)
-
-        def set_halign(self, align):
-            self.properties["halign"] = align
-
-        def set_hexpand(self, expand):
-            self.properties["hexpand"] = expand
-
-        def set_row_spacing(self, spacing):
-            self.properties["row_spacing"] = spacing
-
-        def set_column_spacing(self, spacing):
-            self.properties["column_spacing"] = spacing
-
-        def set_border_width(self, width):
-            self.properties["border_width"] = width
-
-    class Label(Widget):
-        pass
-
-    class Entry(Widget):
-        text = ""
-
-        def set_text(self, text):
-            self.text = text
-            self.emit("changed")
-
-        def get_text(self):
-            return self.text
-
-    class Grid(Widget):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.children = []
-
-        def attach(self, child, left, top, width, height):
-            self.children.append(child)
-
-    Gtk = types.SimpleNamespace(
-        Grid=Grid,
-        Label=Label,
-        Entry=Entry,
-        Align=types.SimpleNamespace(START=0, FILL=1, END=2, CENTER=3),
-    )
-
     class Activatable:
         """The libpeas extension point the adapter implements."""
 
-    class Configurable:
-        """The libpeas-gtk extension point the preferences pane implements."""
-
     Peas = types.SimpleNamespace(Activatable=Activatable)
-    PeasGtk = types.SimpleNamespace(Configurable=Configurable)
 
     RB = types.SimpleNamespace(
         RhythmDBPropType=types.SimpleNamespace(
@@ -592,36 +355,12 @@ def install_stubs():
                 raise StubError("not playing")
             return self.playing_time
 
-    class Application:
-        """RBShellApplication: where the adapter registers its menu action."""
-
-        def __init__(self):
-            self.actions = {}
-            self.menu_items = []
-            self.removed_menu_items = []
-            self.removed_actions = []
-
-        def add_action(self, action):
-            self.actions[action.name] = action
-
-        def remove_action(self, name):
-            self.removed_actions.append(name)
-            self.actions.pop(name, None)
-
-        def add_plugin_menu_item(self, path, item_id, item):
-            self.menu_items.append((path, item_id, item))
-
-        def remove_plugin_menu_item(self, path, item_id):
-            self.removed_menu_items.append((path, item_id))
-
     class Shell:
         """RBShell: the object libpeas hands to do_activate."""
 
         def __init__(self):
             self.props = types.SimpleNamespace(
                 shell_player=Player(),
-                window=types.SimpleNamespace(name="window"),
-                application=Application(),
             )
 
     class Entry_:
@@ -641,9 +380,7 @@ def install_stubs():
     repository.Gio = Gio
     repository.GLib = GLib
     repository.GObject = GObject
-    repository.Gtk = Gtk
     repository.Peas = Peas
-    repository.PeasGtk = PeasGtk
     repository.RB = RB
 
     gi_module = types.ModuleType("gi")
@@ -654,10 +391,8 @@ def install_stubs():
     sys.modules["gi.repository"] = repository
 
     env.Gio = Gio
-    env.Gtk = Gtk
     env.Shell = Shell
     env.Player = Player
-    env.Application = Application
     env.Entry = Entry_
     return env
 
@@ -691,7 +426,6 @@ class PluginTestCase(unittest.TestCase):
 
         self.shell = STUBS.Shell()
         self.player = self.shell.props.shell_player
-        self.application = self.shell.props.application
         self.plugin = lxlyrics.LxLyrics()
         self.plugin.object = self.shell
 
@@ -710,10 +444,6 @@ class PluginTestCase(unittest.TestCase):
             os.environ["PATH"] = previous
 
     @property
-    def action(self):
-        return self.application.actions["lxlyrics-toggle"]
-
-    @property
     def proc(self):
         return STUBS.processes[-1]
 
@@ -726,50 +456,23 @@ class PluginTestCase(unittest.TestCase):
         self.proc.stdin.ack()
         self.proc.stdin.raw = b""
 
-    def stored_config(self):
-        """The persisted state, read back the way a restarted Rhythmbox would."""
-        config = lxlyrics.SessionConfig()
-        config.load()
-        return config
-
     def start_session(self):
         self.plugin.do_activate()
-        self.action.activate()
         self.clear_written()
         return self.proc
 
-    def make_executable(self, directory, name):
-        path = os.path.join(directory, name)
+    def write_key_file(self, text):
+        path = lxlyrics.config_file_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\nexit 0\n")
-        os.chmod(path, 0o755)
-        return path
-
-    def configure_app(self, directory, enabled=False):
-        """A config whose app executable lives at a known directory."""
-        app_path = self.make_executable(directory, "lx-lyrics-app")
-        config = lxlyrics.SessionConfig()
-        config.app_path = app_path
-        config.enabled = enabled
-        config.save()
-        return app_path
+            handle.write(text)
 
 
-class ToggleTests(PluginTestCase):
-    def test_toggle_spawns_the_app_and_writes_hello_then_the_snapshot(self):
-        self.plugin.do_activate()
-        self.assertTrue(self.action.stateful, "only a stateful action renders as checkable")
-        self.assertEqual(
-            [
-                (path, item_id, item.detailed_action)
-                for path, item_id, item in self.application.menu_items
-            ],
-            [("view", "lxlyrics-toggle", "app.lxlyrics-toggle")],
-        )
-        self.assertFalse(self.action.is_checked())
+class SessionTests(PluginTestCase):
+    def test_activating_spawns_the_app_and_writes_hello_then_the_snapshot(self):
         self.assertEqual(STUBS.processes, [])
 
-        self.action.activate()
+        self.plugin.do_activate()
 
         self.assertEqual(self.proc.argv, ["lx-lyrics-app", "--player-feed"])
         self.assertEqual(
@@ -777,23 +480,19 @@ class ToggleTests(PluginTestCase):
             STUBS.Gio.SubprocessFlags.STDIN_PIPE | STUBS.Gio.SubprocessFlags.STDOUT_PIPE,
         )
         self.assertEqual(self.written(), [HELLO_LINE, EMPTY_INFO_LINE, STOP_LINE])
-        self.assertTrue(self.action.is_checked())
-        self.assertTrue(self.stored_config().enabled)
 
-    def test_toggle_off_closes_the_app_stdin_and_forgets_the_session(self):
+    def test_deactivating_closes_the_app_stdin(self):
         self.start_session()
 
-        self.action.activate()
+        self.plugin.do_deactivate()
 
         self.assertTrue(self.proc.stdin.closed, "EOF is how the adapter ends a session (§2)")
         self.assertFalse(self.proc.killed, "the app gets the grace window to flush and exit")
-        self.assertFalse(self.action.is_checked())
-        self.assertFalse(self.stored_config().enabled)
         self.assertIsNone(self.plugin.session)
 
     def test_a_child_that_ignores_the_stdin_eof_is_killed_after_the_grace_window(self):
         self.start_session()
-        self.action.activate()
+        self.plugin.do_deactivate()
 
         self.assertEqual(
             [interval for interval, _callback, _args in STUBS.timeouts],
@@ -806,34 +505,30 @@ class ToggleTests(PluginTestCase):
 
     def test_a_child_that_exits_on_its_own_is_not_killed(self):
         self.start_session()
-        self.action.activate()
+        self.plugin.do_deactivate()
         self.proc.feed_exit()
 
         STUBS.run_timeouts()
 
         self.assertFalse(self.proc.killed)
 
-    def test_a_remembered_session_starts_when_the_plugin_activates(self):
-        config = lxlyrics.SessionConfig()
-        config.app_path = "/opt/lx-lyrics/lx-lyrics-app"
-        config.enabled = True
-        config.save()
-
-        self.plugin.do_activate()
-
-        self.assertEqual(self.proc.argv, ["/opt/lx-lyrics/lx-lyrics-app", "--player-feed"])
-        self.assertTrue(self.action.is_checked())
-
-    def test_an_app_that_cannot_run_leaves_the_toggle_off(self):
+    def test_an_app_that_cannot_run_leaves_the_plugin_idle(self):
         STUBS.spawn_error = StubError("Failed to execute child process")
 
         self.plugin.do_activate()
-        self.action.activate()
 
         self.assertEqual(STUBS.processes, [])
-        self.assertFalse(self.action.is_checked())
         self.assertIsNone(self.plugin.session)
-        self.assertFalse(self.stored_config().enabled)
+
+    def test_an_idle_plugin_can_be_activated_again(self):
+        self.start_session()
+        self.proc.stdout.feed_eof()
+        self.plugin.do_deactivate()
+
+        self.plugin.do_activate()
+
+        self.assertEqual(len(STUBS.processes), 2)
+        self.assertIsNotNone(self.plugin.session)
 
 
 class EventMappingTests(PluginTestCase):
@@ -915,7 +610,7 @@ class EventMappingTests(PluginTestCase):
             ],
         )
         self.assertIn("replacing unencodable characters", output.getvalue())
-        self.assertTrue(self.action.is_checked(), "the session survives an unencodable path")
+        self.assertIsNotNone(self.plugin.session, "the session survives an unencodable path")
 
     def test_a_non_local_uri_has_no_path(self):
         self.start_session()
@@ -1022,25 +717,22 @@ class EventMappingTests(PluginTestCase):
 
 
 class AppToHostTests(PluginTestCase):
-    def test_close_requested_clears_the_toggle_and_the_remembered_session(self):
+    def test_close_requested_from_an_older_app_ends_the_session(self):
         self.start_session()
 
         self.proc.stdout.feed_line('{"v":2,"action":"close_requested"}')
 
-        self.assertFalse(self.action.is_checked())
-        self.assertFalse(self.stored_config().enabled)
         self.assertIsNone(self.plugin.session)
         self.assertFalse(self.proc.killed, "the app closes itself; do not kill the animation")
         self.assertEqual(self.written(), [])
 
-    def test_a_vanished_app_clears_the_toggle(self):
+    def test_a_vanished_app_ends_the_session_without_a_respawn(self):
         self.start_session()
 
         self.proc.stdout.feed_eof()
 
-        self.assertFalse(self.action.is_checked())
-        self.assertFalse(self.stored_config().enabled)
         self.assertIsNone(self.plugin.session)
+        self.assertEqual(len(STUBS.processes), 1)
 
     def test_an_over_cap_app_line_is_a_protocol_error(self):
         self.start_session()
@@ -1052,8 +744,6 @@ class AppToHostTests(PluginTestCase):
 
         self.assertIn("protocol error", output.getvalue())
         self.assertIn(str(lxlyrics.MAX_LINE_BYTES + 1), output.getvalue())
-        self.assertFalse(self.action.is_checked())
-        self.assertFalse(self.stored_config().enabled)
         self.assertIsNone(self.plugin.session)
         self.assertTrue(self.proc.killed, "the child is not left running")
 
@@ -1067,7 +757,7 @@ class AppToHostTests(PluginTestCase):
 
         self.assertNotIn("protocol error", output.getvalue())
         self.assertIn("ignoring non-JSON line", output.getvalue())
-        self.assertTrue(self.action.is_checked(), "the cap is a limit, not a boundary error")
+        self.assertIsNotNone(self.plugin.session, "the cap is a limit, not a boundary error")
 
     def test_an_over_cap_line_without_a_newline_is_a_protocol_error(self):
         self.start_session()
@@ -1079,8 +769,6 @@ class AppToHostTests(PluginTestCase):
         self.assertIn("protocol error", output.getvalue())
         self.assertIn("without a newline", output.getvalue())
         self.assertIn(str(lxlyrics.MAX_LINE_BYTES + 1), output.getvalue())
-        self.assertFalse(self.action.is_checked())
-        self.assertFalse(self.stored_config().enabled)
         self.assertIsNone(self.plugin.session)
         self.assertTrue(self.proc.killed, "an endless line must not stall the main loop")
 
@@ -1093,7 +781,6 @@ class AppToHostTests(PluginTestCase):
 
         self.assertIn("protocol error", output.getvalue())
         self.assertIn("not valid UTF-8", output.getvalue())
-        self.assertFalse(self.action.is_checked())
         self.assertIsNone(self.plugin.session)
         self.assertTrue(self.proc.killed)
 
@@ -1111,7 +798,7 @@ class AppToHostTests(PluginTestCase):
         self.proc.stdout.feed_line("warning: something leaked to stdout")
         self.player.emit("elapsed-nano-changed", 0)
 
-        self.assertTrue(self.action.is_checked())
+        self.assertIsNotNone(self.plugin.session)
         self.assertEqual(
             self.written(),
             ['{"v":2,"action":"set_status","isPlay":true,"played_time":0}\n'],
@@ -1125,8 +812,6 @@ class AppToHostTests(PluginTestCase):
             self.proc.stdout.feed_line(line)
 
         self.assertIn("protocol error", output.getvalue())
-        self.assertFalse(self.action.is_checked())
-        self.assertFalse(self.stored_config().enabled)
         self.assertIsNone(self.plugin.session)
         self.assertTrue(self.proc.killed, "a child that broke the protocol is not left running")
 
@@ -1161,7 +846,7 @@ class WritePathTests(PluginTestCase):
         self.assertIn(b'"played_time":96000}', feed.pending[-1], "the newest state is kept")
         self.assertNotIn(b'"played_time":1000}', feed.pending, "the oldest state is dropped")
         self.assertEqual(output.getvalue().count("not reading"), 1, "one line per episode")
-        self.assertTrue(self.action.is_checked(), "a stalled app does not end the session")
+        self.assertIsNotNone(self.plugin.session, "a stalled app does not end the session")
 
     def test_the_overflow_warning_returns_after_the_queue_drains(self):
         self.start_session()
@@ -1182,13 +867,12 @@ class WritePathTests(PluginTestCase):
         self._emit_states(5)
         self.assertIsNotNone(self.proc.stdin.pending, "a write is stuck on the app")
 
-        self.action.activate()  # toggle off while that write waits
+        self.plugin.do_deactivate()  # while that write waits
 
         self.assertTrue(self.proc.stdin.closed)
         STUBS.run_timeouts()  # the grace timer still runs while the write is pending
         self.assertTrue(self.proc.killed)
         self.assertIsNone(self.plugin.session)
-        self.assertFalse(self.stored_config().enabled)
 
     def test_a_short_write_keeps_the_line_in_one_piece(self):
         self.start_session()
@@ -1217,11 +901,10 @@ class WritePathTests(PluginTestCase):
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            self.action.activate()
+            self.plugin.do_deactivate()
 
         self.assertNotIn("closing the app's stdin failed", output.getvalue())
         self.assertIsNone(self.plugin.session)
-        self.assertFalse(self.stored_config().enabled)
         STUBS.run_timeouts()
         self.assertTrue(self.proc.killed)
 
@@ -1231,26 +914,20 @@ class WritePathTests(PluginTestCase):
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            self.action.activate()
+            self.plugin.do_deactivate()
 
         self.assertIn("closing the app's stdin failed", output.getvalue())
         self.assertIsNone(self.plugin.session)
 
 
 class LifecycleTests(PluginTestCase):
-    def test_deactivate_stops_the_app_and_drops_every_shell_reference(self):
+    def test_deactivate_drops_the_player_reference(self):
         self.start_session()
+        session = self.plugin.session
 
         self.plugin.do_deactivate()
 
-        self.assertTrue(self.proc.stdin.closed)
-        self.assertEqual(self.application.removed_menu_items, [("view", "lxlyrics-toggle")])
-        self.assertEqual(self.application.removed_actions, ["lxlyrics-toggle"])
-        self.assertIsNone(self.plugin.action)
-        self.assertIsNone(self.plugin.application)
-        self.assertIsNone(self.plugin.shell_window)
-        self.assertIsNone(self.plugin.shell_player)
-        self.assertIsNone(self.plugin.shell)
+        self.assertIsNone(session.player, "a reference kept here stops Rhythmbox from exiting")
 
     def test_a_failed_write_ends_the_session_instead_of_wedging(self):
         self.start_session()
@@ -1263,187 +940,8 @@ class LifecycleTests(PluginTestCase):
             self.written()
 
         self.assertIn("writing to the app failed", output.getvalue())
-        self.assertFalse(self.action.is_checked())
-        self.assertFalse(self.stored_config().enabled)
         self.assertIsNone(self.plugin.session)
         self.assertTrue(self.proc.killed)
-
-    def test_deactivate_remembers_that_the_session_was_on(self):
-        self.start_session()
-
-        self.plugin.do_deactivate()
-
-        self.assertTrue(self.stored_config().enabled)
-
-    def test_the_session_is_absent_until_it_is_toggled(self):
-        self.plugin.do_activate()
-
-        self.assertIsNone(self.plugin.session)
-        self.assertEqual(STUBS.processes, [])
-
-
-class HotkeyTests(PluginTestCase):
-    """The global-shortcut helper: spawned with the plugin, flipped by fd 3."""
-
-    def _start_with_helper(self):
-        helper = self.make_executable(self.path_dir, lxlyrics.HOTKEY_NAME)
-        self.configure_app(self.xdg_dir)
-        self.plugin.do_activate()
-        self.assertEqual(len(STUBS.helper_processes), 1)
-        return helper, STUBS.helper_processes[-1]
-
-    def test_the_helper_starts_with_the_plugin_not_with_a_session(self):
-        helper, proc = self._start_with_helper()
-
-        self.assertEqual(proc.argv, [helper, "--pipe-fd", "3"])
-        self.assertEqual([target for _source, target in proc.taken_fds], [3])
-        self.assertIsNotNone(self.plugin.hotkey)
-        self.assertIsNotNone(STUBS.helper_stream)
-        self.assertEqual(STUBS.processes, [], "no lyrics session is spawned by activation")
-
-    def test_the_shortcut_opens_and_closes_the_session(self):
-        self._start_with_helper()
-
-        STUBS.helper_stream.feed_line("toggle")
-
-        self.assertIsNotNone(self.plugin.session)
-        self.assertTrue(self.action.is_checked())
-        self.assertTrue(self.stored_config().enabled)
-
-        STUBS.helper_stream.feed_line("toggle")
-
-        self.assertIsNone(self.plugin.session)
-        self.assertFalse(self.action.is_checked())
-        self.assertFalse(self.stored_config().enabled)
-
-    def test_ready_and_unavailable_are_logged_once(self):
-        self._start_with_helper()
-        output = io.StringIO()
-
-        with contextlib.redirect_stdout(output):
-            STUBS.helper_stream.feed_line("ready CTRL+ALT+l")
-            STUBS.helper_stream.feed_line("ready CTRL+ALT+l")
-            STUBS.helper_stream.feed_line("unavailable no session bus")
-            STUBS.helper_stream.feed_line("unavailable no session bus")
-
-        text = output.getvalue()
-        self.assertEqual(text.count("global shortcut bound to CTRL+ALT+l"), 1)
-        self.assertEqual(text.count("global shortcut unavailable (no session bus)"), 1)
-        self.assertFalse(self.action.is_checked(), "status never starts a session")
-
-    def test_unknown_and_empty_lines_leave_the_session_alone(self):
-        self._start_with_helper()
-        STUBS.helper_stream.feed_line("toggle")
-        output = io.StringIO()
-
-        with contextlib.redirect_stdout(output):
-            STUBS.helper_stream.feed_line("")
-            STUBS.helper_stream.feed_line("what is this")
-
-        self.assertIsNotNone(self.plugin.session)
-        self.assertIn("shortcut helper: what is this", output.getvalue())
-
-    def test_an_overlong_status_line_is_discarded_until_its_newline(self):
-        self._start_with_helper()
-
-        STUBS.helper_stream.feed_bytes(b"x" * (lxlyrics.HOTKEY_STATUS_BYTES + 1))
-        STUBS.helper_stream.feed_bytes(b"more garbage\n")
-        STUBS.helper_stream.feed_line("toggle")
-
-        self.assertIsNotNone(self.plugin.session, "the next well-formed line still works")
-        self.assertTrue(self.action.is_checked())
-
-    def test_helper_eof_is_logged_once_and_never_touches_the_session(self):
-        _helper, proc = self._start_with_helper()
-        STUBS.helper_stream.feed_line("toggle")
-        stream = STUBS.helper_stream
-        output = io.StringIO()
-
-        with contextlib.redirect_stdout(output):
-            stream.feed_eof()
-
-        self.assertTrue(stream.closed)
-        self.assertEqual(proc.signals, [signal.SIGTERM])
-        self.assertIsNotNone(self.plugin.session, "a dead helper does not end the lyrics")
-        self.assertTrue(self.action.is_checked())
-        self.assertEqual(output.getvalue().count("shortcut helper exited"), 1)
-        proc.feed_exit()
-        STUBS.run_timeouts()
-        self.assertFalse(proc.killed, "a helper that left on its own is not killed")
-
-    def test_a_missing_helper_logs_once_and_the_plugin_still_works(self):
-        output = io.StringIO()
-
-        with contextlib.redirect_stdout(output):
-            self.plugin.do_activate()
-
-        self.assertIsNone(self.plugin.hotkey)
-        self.assertIn("lx-lyrics-hotkey not found", output.getvalue())
-        self.assertEqual(output.getvalue().count("not found"), 1)
-        self.action.activate()
-        self.assertIsNotNone(self.plugin.session)
-
-    def test_a_helper_that_cannot_spawn_logs_once_and_the_plugin_still_works(self):
-        self.make_executable(self.path_dir, lxlyrics.HOTKEY_NAME)
-        self.configure_app(self.xdg_dir)
-        STUBS.helper_spawn_error = StubError("Failed to execute child process")
-        output = io.StringIO()
-
-        with contextlib.redirect_stdout(output):
-            self.plugin.do_activate()
-
-        self.assertIsNone(self.plugin.hotkey)
-        self.assertEqual(STUBS.helper_processes, [])
-        self.assertIn("cannot run", output.getvalue())
-        self.assertEqual(output.getvalue().count("global shortcut is unavailable"), 1)
-        self.action.activate()
-        self.assertIsNotNone(self.plugin.session)
-
-    def test_deactivate_stops_the_helper(self):
-        _helper, proc = self._start_with_helper()
-        stream = STUBS.helper_stream
-
-        self.plugin.do_deactivate()
-
-        self.assertTrue(stream.closed)
-        self.assertEqual(proc.signals, [signal.SIGTERM])
-        self.assertIsNone(self.plugin.hotkey)
-        proc.feed_exit()
-        STUBS.run_timeouts()
-        self.assertFalse(proc.killed)
-
-    def test_stopping_the_helper_twice_is_a_no_op(self):
-        _helper, proc = self._start_with_helper()
-        hotkey = self.plugin.hotkey
-
-        hotkey.stop()
-        hotkey.stop()
-
-        self.assertEqual(proc.signals, [signal.SIGTERM])
-
-
-class HotkeyPathTests(PluginTestCase):
-    def test_prefers_the_helper_next_to_the_app(self):
-        app_dir = tempfile.mkdtemp(prefix="lxlyrics-app-")
-        self.addCleanup(shutil.rmtree, app_dir, True)
-        app_path = self.make_executable(app_dir, "lx-lyrics-app")
-        helper = self.make_executable(app_dir, lxlyrics.HOTKEY_NAME)
-
-        self.assertEqual(lxlyrics.resolve_hotkey_path(app_path), helper)
-
-    def test_falls_back_to_path(self):
-        helper = self.make_executable(self.path_dir, lxlyrics.HOTKEY_NAME)
-
-        self.assertEqual(lxlyrics.resolve_hotkey_path("/nowhere/lx-lyrics-app"), helper)
-
-    def test_a_bare_app_name_is_resolved_before_its_directory(self):
-        self.make_executable(self.path_dir, "lx-lyrics-app")
-        helper = self.make_executable(self.path_dir, lxlyrics.HOTKEY_NAME)
-
-        self.assertEqual(lxlyrics.resolve_hotkey_path("lx-lyrics-app"), helper)
-
-    def test_a_missing_helper_is_none(self):
-        self.assertIsNone(lxlyrics.resolve_hotkey_path("/nowhere/lx-lyrics-app"))
 
 
 class ConfigTests(PluginTestCase):
@@ -1453,20 +951,20 @@ class ConfigTests(PluginTestCase):
             os.path.join(self.xdg_dir, "lx-lyrics", "rhythmbox.conf"),
         )
 
-    def test_the_preferences_pane_changes_the_executable_that_gets_spawned(self):
-        pane = lxlyrics.LxLyricsConfig()
-        pane.do_create_configure_widget()
-        self.assertEqual(pane.app_path_entry.get_text(), "lx-lyrics-app")
+    def test_the_app_path_comes_from_the_key_file(self):
+        # An older build's file: its on/off state no longer means anything.
+        self.write_key_file("[lx-lyrics]\nenabled=false\napp-path=/opt/lx/lx-lyrics-app\n")
 
-        pane.app_path_entry.set_text("/usr/local/bin/lx-lyrics-app")
-
-        self.assertEqual(self.stored_config().app_path, "/usr/local/bin/lx-lyrics-app")
         self.plugin.do_activate()
-        self.action.activate()
-        self.assertEqual(self.proc.argv[0], "/usr/local/bin/lx-lyrics-app")
 
-        pane.app_path_entry.set_text("")
-        self.assertEqual(self.stored_config().app_path, "/usr/local/bin/lx-lyrics-app")
+        self.assertEqual(self.proc.argv, ["/opt/lx/lx-lyrics-app", "--player-feed"])
+
+    def test_an_empty_app_path_means_the_bare_name(self):
+        self.write_key_file("[lx-lyrics]\napp-path=\n")
+
+        self.plugin.do_activate()
+
+        self.assertEqual(self.proc.argv[0], "lx-lyrics-app")
 
 
 if __name__ == "__main__":

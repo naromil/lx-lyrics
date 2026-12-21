@@ -46,13 +46,15 @@ app owns **all** lyric acquisition, parsing, line selection, and rendering.
   It pulls frames only while playback is running, the setting is on, the window is visible, and
   the host declared `spectrum: true`.
 - **Pause-hide**: the window hides while playback is paused.
+- **One app for every player**: it follows the player that started playing last, with one tray icon and one global shortcut (`Ctrl+Alt+L` unless the desktop assigned another).
 - Drag to move, resize, lock, always-on-top.
 
 ## Build
 
 Prerequisites:
 
-- Qt 6 >= 6.4 — Widgets
+- Qt 6 >= 6.4 — Widgets, Network (its local sockets), Svg at run time for the icon
+- gio-2.0 (optional) — the `lx-lyrics-hotkey` helper behind the global shortcut
 - TagLib (2.x) — embedded lyric tags
 - ICU (`libicuuc`) — GB18030 / BIG5 decoding
 - zlib — inflating Kugou `.krc` sidecars
@@ -73,27 +75,26 @@ installs all six).
 
 ```sh
 ./build/lx-lyrics-app --demo             # self-fed demo
-./build/lx-lyrics-app --player-feed      # host-driven; an adapter spawns the app this way
-./build/lx-lyrics-app                    # inert window (no host, no self-feed)
+./build/lx-lyrics-app                    # the app; opens its settings
+./build/lx-lyrics-app --background       # the app, without opening anything
+./build/lx-lyrics-app --player-feed      # the relay a player's adapter spawns
 ```
 
-- `--player-feed` — speak protocol v2 over stdin/stdout. The adapter spawns the app as its
-  **direct child**; **EOF on stdin means the player is gone and the app quits immediately** —
-  and it is the *only* quit trigger: a host that stops draining (or closes) the app's stdout
-  gets one warning and its app→host lines dropped, not a dead app.
-  Playing context (path, metadata, state, position, optional spectrum) arrives as
-  `hello`/`set_*` JSON lines; the app reads the lyrics for `set_info.path` itself.
+- **The app** lives in the tray. It listens for players on `$XDG_RUNTIME_DIR/lx-lyrics.sock`, shows
+  the lyrics window while one is connected, and stays until it is quit from the tray menu. Starting
+  it again only opens the running one's settings. When a player started it, its log is
+  `~/.cache/lx-lyrics/app.log`.
+- `--player-feed` — no window. Speaks protocol v2 over stdin/stdout with the adapter that spawned
+  it and carries the lines to the app, starting the app when there is none (`../docs/protocol.md`
+  §2). **EOF on stdin means the player is gone** and ends it. The app reads the lyrics for
+  `set_info.path` itself.
 - `--demo` — no host. The app self-feeds a fake track through the **same** pipeline as a host
   `set_info` message, so the full parse/render path is exercised. That snapshot carries the
   playback state (`isPlay` + `played_time`), so playback starts from the snapshot with no extra
   `play(0)`. The visualizer is self-fed too (a synthetic transport answers the same pull
   requests a host answers), so `--demo` with `desktopLyric.audioVisualization` on renders
   animated bars with no host attached.
-- With no flag the app opens an inert window — there is no host to feed it, so the lyric area
-  stays blank.
-
-`--player-feed` wins over `--demo` when both are given. The pre-v2 `--ws` / `--exit-on-disconnect`
-flags are gone; the feed replaced the socket transport.
+`LX_LYRICS_SOCKET` moves the socket, for tests or a second, separate instance.
 
 The app forces the xcb platform and `QT_FORCE_STDERR_LOGGING=1` at startup — Qt ≥ 6.11 silences
 `qInfo`/`qWarning` when stderr is a pipe, which is exactly the feed setup. Set either environment
@@ -124,8 +125,7 @@ value's natural type so null round-trips.
 
 Press **`Ctrl+,`** to open the settings dialog (the control bar hides when the window is locked,
 so the shortcut is the way back). Every change writes through the config and re-renders live.
-A host can also ask for the dialog over the feed (`open_settings`), e.g. from the Fooyin
-plugin's Configure dialog in its Plugins page or the Audacious plugin's settings page.
+The tray icon's menu and the application menu entry open it too.
 
 ## Out-of-sync lyrics
 
@@ -136,7 +136,7 @@ not saved.
 
 ## Tests
 
-Eight QTest suites (186 slots total), run with CTest:
+Nine suites, run with CTest:
 
 ```sh
 QT_QPA_PLATFORM=offscreen ctest --test-dir build
@@ -145,16 +145,20 @@ QT_QPA_PLATFORM=offscreen ctest --test-dir build
 The `config` suite constructs a `QApplication`; without `QT_QPA_PLATFORM=offscreen` it aborts on a
 headless box with no display server.
 
-| Suite | Binary | Slots |
-|---|---|---|
-| engine | `lyrics-app-tests` | 44 |
-| lyricplayer | `lyrics-app-lyricplayer-tests` | 33 |
-| feed | `lyrics-app-feed-tests` | 36 |
-| config | `lyrics-app-config-tests` | 10 |
-| renderer | `lyrics-app-renderer-tests` | 21 |
-| controller | `lyrics-app-controller-tests` | 36 |
-| orphan | `lyrics-app-orphan-tests` | 5 |
-| hotkey_helper | `lyrics-app-hotkey-tests` | 1 |
+| Suite | Binary |
+|---|---|
+| engine | `lyrics-app-tests` |
+| lyricplayer | `lyrics-app-lyricplayer-tests` |
+| feed | `lyrics-app-feed-tests` |
+| hub | `lyrics-app-hub-tests` |
+| config | `lyrics-app-config-tests` |
+| renderer | `lyrics-app-renderer-tests` |
+| controller | `lyrics-app-controller-tests` |
+| orphan | `lyrics-app-orphan-tests` |
+| hotkey_helper | `lyrics-app-hotkey-tests` |
+
+The `hub` suite covers the one-app wiring over real sockets: which player is followed, what the
+relay replays, and when it starts, waits for or gives up on the app.
 
 The `feed` suite compiles **both halves** of the wire contract — the app's `FeedReader` and the
 Fooyin adapter's Fooyin-free `FeedWriter` (`../plugins/fooyin/src/feedwriter.cpp`) — and asserts

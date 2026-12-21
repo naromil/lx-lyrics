@@ -36,6 +36,10 @@ public:
   // `source` = the app's stdin, `sink` = the app's stdout.
   FeedReader(QIODevice* source, QIODevice* sink, QObject* parent = nullptr);
 
+  // The handshake is done, so the player may be followed.
+  [[nodiscard]] bool isReady() const { return m_helloSeen && !m_failed && !m_exited; }
+  // The name the player gave in its hello line.
+  [[nodiscard]] QString hostName() const { return m_hostName; }
   // The host declared analyser availability in its hello line.
   [[nodiscard]] bool spectrumSupported() const;
   // Ask for one spectrum frame. No-op until hello declared spectrum:true (§5:
@@ -75,6 +79,7 @@ private:
   QIODevice* m_source = nullptr;
   QIODevice* m_sink = nullptr;
   QByteArray m_buffer;
+  QString m_hostName;
   bool m_helloSeen = false;
   bool m_spectrum = false;
   bool m_failed = false;

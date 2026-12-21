@@ -17,7 +17,7 @@
 #include "bridge/pausehide.h"
 #include "clioptions.h"
 #include "config/desktoplyricconfig.h"
-#include "host/feedreader.h"
+#include "host/playerhub.h"
 #include "i18n/translationmanager.h"
 
 // Shared application state. Later tasks attach the lyric renderer here.
@@ -38,18 +38,16 @@ public:
   std::unique_ptr<TranslationManager> i18n;
   QPointer<QWidget> mainWindow;
 
-  // Player feed (docs/protocol.md v2). Created in main() only with
-  // --player-feed, where the app is a direct child of the player's adapter;
-  // the signals are wired into the app pipeline there (LyricController +
-  // PauseHide + SpectrumBridge).
-  std::unique_ptr<FeedReader> feedReader;
+  // The connected players (docs/protocol.md). Created in main() outside --demo,
+  // where its signals are wired into the pipeline.
+  std::unique_ptr<PlayerHub> playerHub;
   // Pause-faint watcher (port of usePauseHide.ts). Always present so the
   // window honors desktopLyric.pauseHide regardless of the connection mode.
   std::unique_ptr<PauseHide> pauseHide;
   // Spectrum-only wiring for the visualizer (task 2.11): forwards analyser
   // frames to the SpectrumWidget and gates its loop off play + the
-  // audioVisualization setting. Created in main() in BOTH modes — the feed
-  // branch and the hostless --demo branch — each with its own transport.
+  // audioVisualization setting. Created in main() in BOTH modes — players and
+  // --demo — each with its own transport.
   std::unique_ptr<SpectrumTransport> spectrumTransport;
   std::unique_ptr<SpectrumBridge> spectrumBridge;
 };

@@ -7,7 +7,7 @@
 #include <QByteArray>
 #include <QObject>
 
-class FeedReader;
+class PlayerHub;
 
 // Where the spectrum frames come from. SpectrumBridge owns the single
 // (playing && audioVisualization) gate and the request loop; a transport only
@@ -40,20 +40,20 @@ signals:
   void playStateChanged(bool playing);
 };
 
-// Player-feed transport: forwards the FeedReader's spectrum messages and the
+// Player-feed transport: forwards the PlayerHub's spectrum messages and the
 // analyser request (which the reader suppresses while the host declared no
 // analyser), and tracks the play boolean carried by the state messages.
 class FeedSpectrumTransport : public SpectrumTransport {
   Q_OBJECT
 
 public:
-  explicit FeedSpectrumTransport(FeedReader* feed, QObject* parent = nullptr);
+  explicit FeedSpectrumTransport(PlayerHub* hub, QObject* parent = nullptr);
 
   void requestFrame() override;
   bool isPlaying() const override { return m_playing; }
 
 private:
-  FeedReader* m_feed;
+  PlayerHub* m_hub;
   bool m_playing = false;
 };
 

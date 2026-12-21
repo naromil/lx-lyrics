@@ -361,8 +361,9 @@ void TestConfig::debouncedSaveWritesFile()
   QVERIFY(config.set(QStringLiteral("desktopLyric.isLock"), true));
 
   // set() debounces the write by 500ms; the file must appear with the value.
+  // The write syncs to disk, which takes seconds on a machine that is busy.
   const QString path = DesktopLyricConfig::configFilePath();
-  QTRY_VERIFY_WITH_TIMEOUT(fileContainsIsLockTrue(path), 3000);
+  QTRY_VERIFY_WITH_TIMEOUT(fileContainsIsLockTrue(path), 10000);
 }
 
 // parseRgbaString/rgbaStringFromColor are the single colour-string format

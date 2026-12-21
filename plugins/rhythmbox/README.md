@@ -1,15 +1,9 @@
 # LX Lyrics — Rhythmbox plugin
 
-A Rhythmbox (libpeas/Python) adapter for the standalone **lx-lyrics** desktop lyrics
-display. The plugin observes `RBShellPlayer`, spawns `lx-lyrics-app --player-feed` as its
-**direct child** and streams newline-delimited v2 JSON to the child's stdin. The app owns
-everything else: it reads the sidecar/embedded lyrics of the file at `path`, parses them,
-and renders them.
-
-The lyric window therefore lives and dies with Rhythmbox: closing the window ends the
-session, and the app quits when its stdin closes. While the plugin is loaded it also runs
-the separate `lx-lyrics-hotkey` helper over an fd-3 pipe, so an optional global shortcut
-can show and hide the same window (see *Global shortcut*).
+A thin Rhythmbox (libpeas/Python) adapter for the **LX Lyrics** app. It observes
+`RBShellPlayer`, spawns `lx-lyrics-app --player-feed` as its **direct child** and streams
+newline-delimited v2 JSON to the child's stdin. It has no settings, menu item or shortcut
+of its own, and it never reads lyrics: the app owns all of that.
 
 ## Install
 
@@ -25,18 +19,14 @@ copies those two files and writes `app-path` into the config file below for you.
 1. Restart Rhythmbox and open **Tools → Plugins** (or **Edit → Plugins**) and make sure
    **LX Lyrics** is enabled — a fresh install ships with `InitiallyEnabled=true`, so it
    usually already is.
-2. Start the lyrics display with **View → LX Lyrics**. This is the session toggle; the
-   plugin's own enable/disable stays Rhythmbox's Plugins page. No lyric window is spawned
-   until you toggle it, so a fresh install never opens one on its own. Activating the
-   plugin also starts `lx-lyrics-hotkey` when it is installed — that process owns the
-   global shortcut and is not itself a lyrics session (see *Global shortcut*).
-3. If `lx-lyrics-app` is not on `PATH`, set its path in **Tools → Plugins → LX Lyrics →
-   Preferences**. The app is always started as `<executable> --player-feed`.
+2. Play something. The lyrics window follows whichever player started playing last, and
+   everything about it is the app's: show or hide it with the global shortcut (`Ctrl+Alt+L`
+   unless the desktop assigned another), its close button or the tray icon, and find the
+   settings in the tray icon's menu.
 
-Closing the lyric window (its control bar or the WM close button) turns the session off
-and remembers that, so it does not come back on the next start. Toggling **View → LX
-Lyrics** off does the same, and so does the app exiting on its own. Disabling the
-*plugin* stops the session but remembers whether it was running.
+The plugin is connected for as long as it is enabled. If the app refuses the connection (a
+protocol error) or cannot be started, the plugin logs it and stays idle until it is enabled
+again or Rhythmbox restarts; it never retries into the same error.
 
 ## Requirements
 
@@ -62,10 +52,6 @@ Lyrics** off does the same, and so does the app exiting on its own. Disabling th
   `meson_options.txt`), so a distribution only has it if it does not switch it off. Where it
   is missing, build it (see below) — do not look for a code workaround here.
 - The lx-lyrics display app (this repository's `lyrics-app`), built and installed.
-- **Optional:** `lx-lyrics-hotkey`, the same directory's GIO helper (the app's CMake builds
-  it when `pkg-config gio-2.0` is found, and installs it next to the app). It provides the
-  global shortcut; without it the plugin and the View-menu toggle work exactly as before,
-  and the adapter logs one `lx-lyrics-hotkey not found` line.
 
 PyGObject version notes (these are Rhythmbox's own build constraints, quoted from its
 `meson.build`):
@@ -136,52 +122,16 @@ plugin depends on it.)
 
 ## Configuration
 
-Session state lives in a plain key file — deliberately not `Gio.Settings`, which would
-mean shipping and compiling a GSettings schema for a user-level plugin:
-
-`$XDG_CONFIG_HOME/lx-lyrics/rhythmbox.conf`
+One key in `$XDG_CONFIG_HOME/lx-lyrics/rhythmbox.conf`, written by
+`../../tools/install.sh`:
 
 ```ini
 [lx-lyrics]
-enabled=true
 app-path=/usr/local/bin/lx-lyrics-app
 ```
 
-`enabled` is the remembered session state; `app-path` is the executable spawned with
-`--player-feed`. Both are written by the plugin (the preferences pane edits `app-path`,
-the View menu toggle and a closed lyric window edit `enabled`). The global shortcut adds no
-key of its own.
-
-## Global shortcut
-
-The plugin runs `lx-lyrics-hotkey` **once while the plugin is loaded**, not once per lyrics
-session, so the shortcut can open the window while no session is running. It starts when
-Rhythmbox activates the plugin and stops when the plugin is disabled (deactivating the
-plugin with a live session stops both; enabling it again starts a fresh helper). Toggling
-**View → LX Lyrics** and pressing the shortcut flip exactly the same session state, the
-same check-mark and the same remembered `enabled` key. Closing the lyric window still ends
-the session and turns the View toggle off; that is a session end, not the plugin being
-disabled, so the helper keeps running and the shortcut can bring the window back.
-
-The helper is the same GIO binary the C adapters use. The adapter creates a pipe, hands the
-write end to the child as file descriptor 3 (`lx-lyrics-hotkey --pipe-fd 3`), closes its own
-copy, and reads the read end asynchronously with `Gio.UnixInputStream`/`Gio.DataInputStream`
-on Rhythmbox's main loop. The helper's newline-terminated status lines are:
-
-| line | meaning |
-|------|---------|
-| `ready <trigger>` | the desktop portal bound the shortcut; logged once |
-| `unavailable <reason>` | no shortcut is available; logged once, the plugin stays fully usable |
-| `toggle` | one key press; flips the session |
-| anything else | ignored/logged; empty lines are ignored and an overlong line (over 4 KiB) is discarded whole until its newline |
-
-No `--accelerator` is passed, so the helper uses its default binding. The helper is looked
-for **next to the resolved app executable** first, then as `lx-lyrics-hotkey` on `PATH`
-(the app's install step puts both in the same `<prefix>/bin`). If it is missing, fails to
-spawn or its pipe breaks, the adapter logs one line and everything else keeps working; if
-it exits later, that is logged once and the lyrics session is never disturbed. A helper
-status line is not a protocol line: the feed cap and §7 actions apply only to the app's
-stdout.
+Without it the plugin runs `lx-lyrics-app` from `PATH`. It is a plain key file rather than
+`Gio.Settings`, which would mean shipping and compiling a schema for a user-level plugin.
 
 ## Debugging
 
@@ -193,8 +143,7 @@ rhythmbox -D lxlyrics
 ```
 
 That shows the adapter's own lines (spawn failures, stray non-JSON output from the app, a
-protocol error that ends the session, the `close_requested`/exit transitions, and the
-shortcut helper's `ready`/`unavailable`/exit reports). Use plain `-d` only if you want all
+protocol error that ends the session, the app going away). Use plain `-d` only if you want all
 of Rhythmbox's debug output.
 
 libpeas's own `libpeas-WARNING **: Could not load plugin loader 'python3'` in that log is
@@ -203,17 +152,14 @@ in Rhythmbox can load — see Requirements.
 
 ## Tests
 
-Hermetic — no Rhythmbox, GTK, PyGObject, display server or helper binary needed. The
-adapter is imported against stub `gi.repository` namespaces, a stub `RBShellPlayer` and a
-stub fd-3 helper process/stream, and the tests assert the exact JSON lines emitted for
-scripted player events (handshake, track change, pause, 500 ms `set_status` coalescing, seek
-discontinuity, `close_requested`), the bounded stdout read (normal, exactly-cap, over-cap
-without a newline, invalid UTF-8, EOF), the process lifecycle, the shortcut transport
-(spawn argv/fd 3, `ready`/`unavailable`/`toggle`/unknown/overlong/EOF, path resolution,
-missing/failed helper), and the key-file round-trip.
+Hermetic — no Rhythmbox, GTK, PyGObject or display server needed. The adapter is imported
+against stub `gi.repository` namespaces and a stub `RBShellPlayer`, and the tests assert the
+exact JSON lines emitted for scripted player events (handshake, track change, pause, 500 ms
+`set_status` coalescing, seek discontinuity), the bounded stdout read (normal, exactly-cap,
+over-cap without a newline, invalid UTF-8, EOF), the process lifecycle and the key file.
 
 ```sh
-python3 -m unittest discover -s plugins/rhythmbox/tests -v   # 56 tests
+python3 -m unittest discover -s plugins/rhythmbox/tests -v
 ```
 
 (From inside this directory, `python3 -m unittest discover -s tests -v` is equivalent.)

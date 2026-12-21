@@ -2,7 +2,7 @@
 
 # lx-lyrics
 
-A standalone desktop-lyrics display, ported from the desktop-lyrics window of [lx-music-desktop](https://github.com/lyswhut/lx-music-desktop): a self-contained lyrics app plus in-process player adapters that drive it.
+A standalone desktop-lyrics display, ported from the desktop-lyrics window of [lx-music-desktop](https://github.com/lyswhut/lx-music-desktop): one lyrics app with its own tray icon, settings and shortcut, plus thin plugins that connect your music players to it.
 
 https://github.com/user-attachments/assets/5c4d514a-bff1-4451-988f-a04ae1c47f10
 
@@ -10,17 +10,26 @@ https://github.com/user-attachments/assets/5c4d514a-bff1-4451-988f-a04ae1c47f10
 
 Seven projects — the display app plus six adapters — with **zero shared C++ source**; the only contract is `docs/protocol.md` **v2** — a stdin/stdout player feed between a player-side adapter and the display app.
 
-- **`lyrics-app/`** — standalone Qt6 / C++23 desktop lyrics window with synchronized scrolling and active-line rendering. Owns lyric acquisition (sidecar `.lrc` with a Kugou `.krc` fallback (10 MiB cap) + embedded tags), parsing, selection, and rendering. Passes its full test suite (8 suites, 186 QTest slots). Runs host-driven (`--player-feed`), self-fed (`--demo`), or as an inert window.
+- **`lyrics-app/`** — standalone Qt6 / C++23 desktop lyrics window with synchronized scrolling and active-line rendering. Owns lyric acquisition (sidecar `.lrc` with a Kugou `.krc` fallback (10 MiB cap) + embedded tags), parsing, selection, and rendering. One app serves every player: it follows the one that started playing last, and owns the settings, the global shortcut and the tray icon.
 - **`plugins/fooyin/`** — Fooyin adapter (>= 0.11.1): spawns `lx-lyrics-app --player-feed` as its direct child and pushes playing context (path, metadata, state, position, spectrum) over the feed. Plugin metadata and the `Plugin`/`CorePlugin`/`GuiPlugin` interfaces load-verified against the installed Fooyin 0.12.6.
 - **`plugins/deadbeef/`** — DeaDBeeF C adapter (`ddb_lxlyrics.so`), API floor 1.16 (DeaDBeeF >= 1.9.3); answers spectrum requests when the player exposes its analyser.
-- **`plugins/rhythmbox/`** — Rhythmbox libpeas Python adapter; Rhythmbox has no analyser API, so it declares `spectrum: false`. It also starts the optional `lx-lyrics-hotkey` global-shortcut helper with the plugin, which toggles the same View action (a missing helper logs one warning and the adapter otherwise works).
+- **`plugins/rhythmbox/`** — Rhythmbox libpeas Python adapter; Rhythmbox has no analyser API, so it declares `spectrum: false`.
 - **`plugins/audacious/`** — Audacious general plugin (`lxlyrics.so`, ≥ 4.6.1; pure POSIX C transport + C++17 glue): spawns the child and pushes playing context, and answers analyser requests through Audacious' public `Visualizer` API (`spectrum: true`).
-- **`plugins/quodlibet/`** — Quod Libet event plugin (single Python module `lxlyrics.py`, ≥ 4.4.0): spawns the child on the GLib main loop and pushes playing context plus `set_fullscreen`; Quod Libet exposes no analyser, so it declares `spectrum: false`. It also starts the optional `lx-lyrics-hotkey` helper while the plugin is enabled: the shortcut toggles only the session, while `close_requested` still turns the plugin off and stops the helper.
+- **`plugins/quodlibet/`** — Quod Libet event plugin (single Python module `lxlyrics.py`, ≥ 4.4.0): spawns the child on the GLib main loop and pushes playing context plus `set_fullscreen`; Quod Libet exposes no analyser, so it declares `spectrum: false`.
 - **`plugins/vlc/`** — VLC 3.0.x interface module (`liblxlyrics_plugin.so`, loaded via `--extraintf=lxlyrics`): a poll-based sampler feeds the child; no analyser is reachable from a plugin, so `spectrum: false`; VLC 4 is unsupported.
 
 ## Player support
 
 Adapters exist for Fooyin, DeaDBeeF, Rhythmbox, Audacious, Quod Libet and VLC. **Strawberry, Clementine, Elisa and Tauon are dropped** — they have no extension mechanism to host an in-process adapter, and per decision there is no MPRIS fallback and no fork.
+
+## Using it
+
+Play something. The lyrics window comes up by itself and follows whichever player started playing last.
+
+- **Show or hide the lyrics:** the global shortcut (`Ctrl+Alt+L`, unless the desktop assigned another), the window's close button, or a click on the tray icon. The choice is remembered.
+- **Settings:** the tray icon's menu, the window's gear, `Ctrl+,`, or LX Lyrics in the application menu.
+- **Another shortcut:** change it in the desktop's own shortcut settings (KDE: System Settings → Shortcuts → LX Lyrics).
+- **Quit:** the tray icon's menu. The next player you start brings it back.
 
 ## Repository layout
 
@@ -62,9 +71,7 @@ the installed `lx-lyrics-app` (Fooyin `AppPath`, DeaDBeeF `lxlyrics.app_path`,
 Rhythmbox `app-path`, Audacious `[lx-lyrics] app_path`, Quod Libet
 `lxlyrics_app_path`, VLC `lxlyrics-app-path`). `--prefix DIR` moves the app to
 `DIR/bin` and nothing else — a plugin only moves with its own
-`--fooyin-plugin-dir`/`--audacious-plugin-dir`/`--vlc-plugin-dir`; `--no-autospawn`
-writes each player's "do not start the lyrics session on your own" state.
-`./tools/install.sh --help` lists the per-adapter header/destination overrides.
+`--fooyin-plugin-dir`/`--audacious-plugin-dir`/`--vlc-plugin-dir`; `./tools/install.sh --help` lists the per-adapter header/destination overrides.
 Adapters that install into a root-owned directory (a distro Audacious, a system VLC
 plugin dir) print the exact `sudo install` command and exit non-zero instead.
 
@@ -74,8 +81,7 @@ Manual fallback (the same steps by hand):
 cd lyrics-app && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug && cmake --build build        # 1. build the display app
 cd ../plugins/fooyin && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug && cmake --build build # 2. build the Fooyin adapter
 cp build/fyplugin_lxlyrics.so ~/.local/lib/fooyin/plugins/                                       # 3. install, restart Fooyin
-# 4. point the plugin at the app binary (Settings -> Lyrics -> LX Lyrics -> AppPath), or put
-#    lyrics-app/build/lx-lyrics-app on your PATH so auto-detect finds it
+# 4. put lyrics-app/build/lx-lyrics-app and lx-lyrics-hotkey on your PATH so the plugin finds them
 ```
 
 Adapter preconditions at a glance (the ones a plain `--player all` run reports when
@@ -106,9 +112,7 @@ click-through, with the control bar hidden):
 Each offset key shows the new value in a short tooltip. The offset is added on top of
 any offset the player sends, applies to the current track only (the next track starts
 from zero) and is not saved. The settings dialog's Playback section shows the same
-value with −0.5 s / +0.5 s / Reset buttons. Showing or hiding the window from outside
-the app is the player adapter's job (its menu item or the optional global shortcut —
-see each adapter's README).
+value with −0.5 s / +0.5 s / Reset buttons.
 
 ## License
 

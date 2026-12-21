@@ -15,28 +15,18 @@
 
 import json
 import os
-import shutil
-import signal
 
 import gi
 
-gi.require_version("Gtk", "3.0")
 gi.require_version("Peas", "1.0")
-gi.require_version("PeasGtk", "1.0")
 gi.require_version("RB", "3.0")
 # pygobject requires the version pins above to run before this import, so it cannot be
 # hoisted to the top of the file.
-from gi.repository import Gio, GLib, GObject, Gtk, Peas, PeasGtk, RB  # noqa: E402
+from gi.repository import Gio, GLib, GObject, Peas, RB  # noqa: E402
 
 PROTOCOL_VERSION = 2
 HOST_NAME = "rhythmbox"
 APP_ARGUMENT = "--player-feed"
-
-# The desktop-lyrics session is toggled from Rhythmbox's View menu; the plugin's own
-# enable/disable is Rhythmbox's Plugins page and is not duplicated here.
-ACTION_ID = "lxlyrics-toggle"
-ACTION_PATH = "view"
-ACTION_LABEL = "LX Lyrics"
 
 # One `set_status` per 500 ms of playback. A jump of a second or more in the elapsed
 # clock cannot be normal progress, so it is read as a user seek: Rhythmbox has no seek
@@ -68,18 +58,6 @@ READ_CHUNK_BYTES = 64 * 1024
 CONFIG_GROUP = "lx-lyrics"
 DEFAULT_APP_PATH = "lx-lyrics-app"
 
-# The global shortcut is owned by the separate `lx-lyrics-hotkey` GIO helper
-# (`lyrics-app/src/hotkey/`), the same fd-3 transport the C adapters use: the plugin
-# passes the write end of a pipe as descriptor 3, the helper reports `ready <trigger>`,
-# `unavailable <reason>` and one `toggle` per press. It runs while the plugin is loaded,
-# not per lyrics session, so the shortcut can open the window as well as close it.
-HOTKEY_NAME = "lx-lyrics-hotkey"
-HOTKEY_PIPE_FD = 3
-# Status lines are ours and tiny; anything longer than this is not a helper report and is
-# dropped whole rather than buffered.
-HOTKEY_STATUS_BYTES = 4096
-HOTKEY_READ_CHUNK_BYTES = 4096
-HOTKEY_STOP_GRACE_MS = 1000
 
 
 def config_file_path():
@@ -163,44 +141,17 @@ def _info_line(path, singer, name, album, is_play, played_time_ms):
     }
 
 
-class SessionConfig:
-    """The plugin's two settings, in a GLib.KeyFile.
+def configured_app_path():
+    """Where the app lives when it is not on $PATH; written by tools/install.sh.
 
-    `Gio.Settings` would mean shipping and compiling a GSettings schema for what is a
-    user-level plugin, so the session state lives in a plain key file.
+    A plain key file: `Gio.Settings` would mean shipping and compiling a schema.
     """
-
-    def __init__(self, path=None):
-        self.path = path or config_file_path()
-        self.enabled = False
-        self.app_path = DEFAULT_APP_PATH
-
-    def load(self):
-        keyfile = GLib.KeyFile.new()
-        try:
-            keyfile.load_from_file(self.path, GLib.KeyFileFlags.NONE)
-        except GLib.Error:
-            return  # no key file yet: the defaults above are the initial state
-        try:
-            self.enabled = keyfile.get_boolean(CONFIG_GROUP, "enabled")
-        except GLib.Error:
-            pass
-        try:
-            app_path = keyfile.get_string(CONFIG_GROUP, "app-path")
-        except GLib.Error:
-            app_path = ""
-        if app_path:
-            self.app_path = app_path
-
-    def save(self):
-        keyfile = GLib.KeyFile.new()
-        keyfile.set_boolean(CONFIG_GROUP, "enabled", self.enabled)
-        keyfile.set_string(CONFIG_GROUP, "app-path", self.app_path)
-        try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            keyfile.save_to_file(self.path)
-        except (GLib.Error, OSError) as err:
-            print("lxlyrics: cannot write %s: %s" % (self.path, err))
+    keyfile = GLib.KeyFile.new()
+    try:
+        keyfile.load_from_file(config_file_path(), GLib.KeyFileFlags.NONE)
+        return keyfile.get_string(CONFIG_GROUP, "app-path") or DEFAULT_APP_PATH
+    except GLib.Error:
+        return DEFAULT_APP_PATH
 
 
 def _safe_text(value):
@@ -228,215 +179,6 @@ def _line_bytes(message):
         label = message.get("name") or message.get("path") or message.get("action") or "?"
         print("lxlyrics: replacing unencodable characters for %s" % _safe_text(label))
         return line.encode("utf-8", "replace")
-
-
-def resolve_hotkey_path(app_path):
-    """The helper next to the resolved app executable, else `lx-lyrics-hotkey` on PATH."""
-    resolved = app_path or DEFAULT_APP_PATH
-    if os.sep not in resolved:
-        resolved = shutil.which(resolved) or resolved
-    directory = os.path.dirname(resolved)
-    if directory:
-        candidate = os.path.join(directory, HOTKEY_NAME)
-        if os.access(candidate, os.X_OK):
-            return candidate
-    return shutil.which(HOTKEY_NAME)
-
-
-def _pipe_input_stream(fd):
-    """A GIO input stream over `fd`, closing it when the stream is closed."""
-    try:
-        # GLib >= 2.80/PyGObject >= 3.50 expose the non-deprecated namespace.
-        from gi.repository import GioUnix  # noqa: F401
-
-        stream = GioUnix.InputStream.new(fd, True)
-    except (ImportError, AttributeError):
-        stream = Gio.UnixInputStream.new(fd, True)
-    return Gio.DataInputStream.new(stream)
-
-
-class HotkeyHelper:
-    """The `lx-lyrics-hotkey` child and the plugin's end of its fd-3 pipe.
-
-    The helper is optional: a missing binary, a failed spawn or a pipe error logs one line
-    and leaves the plugin fully usable without a shortcut. `toggle` flips the same session
-    switch the View menu drives; the one-shot `ready`/`unavailable` reports are logged
-    once, and an overlong or malformed line is ignored, so the helper can never take the
-    plugin down with it.
-    """
-
-    def __init__(self, app_path, on_toggle, log=print, warn=print):
-        self.app_path = app_path
-        self.on_toggle = on_toggle
-        self.log = log
-        self.warn = warn
-        self.proc = None
-        self.stream = None
-        self.read_fd = None
-        self.buffer = bytearray()
-        self.discarding = False
-        self.child_exited = False
-        self.ready_reported = False
-        self.unavailable_reported = False
-        self.eof_reported = False
-
-    def start(self):
-        """Spawn the helper. False (with one log line) when it cannot run."""
-        if self.proc is not None or self.stream is not None:
-            return True
-        path = resolve_hotkey_path(self.app_path)
-        if path is None:
-            self.warn(
-                "lxlyrics: %s not found; the global shortcut is unavailable" % HOTKEY_NAME
-            )
-            return False
-        try:
-            read_fd, write_fd = os.pipe()
-        except OSError as err:
-            self.warn("lxlyrics: cannot create the shortcut pipe: %s" % err)
-            return False
-        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
-        launcher.take_fd(write_fd, HOTKEY_PIPE_FD)
-        try:
-            self.proc = launcher.spawnv([path, "--pipe-fd", str(HOTKEY_PIPE_FD)])
-        except GLib.Error as err:
-            self.warn(
-                "lxlyrics: cannot run %s: %s; the global shortcut is unavailable" % (path, err)
-            )
-            os.close(read_fd)
-            return False
-        finally:
-            # `take_fd` leaves the parent's descriptor open; closing it here makes the
-            # child's fd 3 the only write end, so its EOF is also the helper's quit trigger.
-            try:
-                os.close(write_fd)
-            except OSError:
-                pass
-        self.read_fd = read_fd
-        self.stream = _pipe_input_stream(read_fd)
-        self.read_status()
-        return True
-
-    def read_status(self):
-        if self.stream is None:
-            return
-        self.stream.read_bytes_async(
-            HOTKEY_READ_CHUNK_BYTES, GLib.PRIORITY_DEFAULT, None, self._status_read
-        )
-
-    def _status_read(self, stream, result):
-        if self.stream is None:
-            return
-        try:
-            chunk = stream.read_bytes_finish(result)
-        except GLib.Error as err:
-            self.warn("lxlyrics: reading from %s failed: %s" % (HOTKEY_NAME, err))
-            self.stop()
-            return
-        data = chunk.get_data() if chunk is not None else b""
-        if not data:
-            if not self.eof_reported:
-                self.eof_reported = True
-                self.log("lxlyrics: the global shortcut helper exited")
-            self.stop()
-            return
-        self._consume_status(data)
-        self.read_status()
-
-    def _consume_status(self, data):
-        """Split raw fd-3 bytes into bounded lines, dropping anything over the cap."""
-        index = 0
-        while index < len(data):
-            newline = data.find(b"\n", index)
-            if newline < 0:
-                piece = data[index:]
-                if not self.discarding:
-                    if len(self.buffer) + len(piece) > HOTKEY_STATUS_BYTES:
-                        self.buffer.clear()
-                        self.discarding = True
-                    else:
-                        self.buffer += piece
-                return
-            piece = data[index:newline]
-            index = newline + 1
-            if self.discarding:
-                self.discarding = False
-                continue
-            if len(self.buffer) + len(piece) > HOTKEY_STATUS_BYTES:
-                self.buffer.clear()
-                continue
-            line = bytes(self.buffer) + piece
-            self.buffer.clear()
-            self.handle_status_line(line)
-
-    def handle_status_line(self, line):
-        """One fd-3 line, already bounded: dispatch, or ignore what is not a report."""
-        if isinstance(line, bytes):
-            try:
-                text = line.decode("utf-8")
-            except UnicodeDecodeError:
-                self.log("lxlyrics: ignoring a non-UTF-8 shortcut line")
-                return
-        else:
-            text = line
-        text = text.rstrip("\r")
-        if not text:
-            return
-        if text == "toggle":
-            self.on_toggle()
-            return
-        if text.startswith("ready "):
-            if not self.ready_reported:
-                self.ready_reported = True
-                self.log("lxlyrics: global shortcut bound to %s" % text[len("ready ") :])
-            return
-        if text.startswith("unavailable "):
-            if not self.unavailable_reported:
-                self.unavailable_reported = True
-                self.warn(
-                    "lxlyrics: global shortcut unavailable (%s)" % text[len("unavailable ") :]
-                )
-            return
-        self.log("lxlyrics: shortcut helper: %s" % text)
-
-    def stop(self):
-        """Quit the helper: close the pipe, terminate, grace, kill. Idempotent."""
-        proc, self.proc = self.proc, None
-        stream, self.stream = self.stream, None
-        fd, self.read_fd = self.read_fd, None
-        self.buffer.clear()
-        self.discarding = False
-        closed = False
-        if stream is not None:
-            try:
-                stream.close()
-                closed = True
-            except GLib.Error as err:
-                self.warn("lxlyrics: closing the shortcut pipe failed: %s" % err)
-        if not closed and fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if proc is None:
-            return
-        try:
-            proc.send_signal(signal.SIGTERM)
-        except GLib.Error as err:
-            self.log("lxlyrics: terminating the shortcut helper failed: %s" % err)
-        self.child_exited = False
-        proc.wait_async(None, self._child_exited)
-        GLib.timeout_add(HOTKEY_STOP_GRACE_MS, self._kill_lingering, proc)
-
-    def _child_exited(self, _proc, _result):
-        """The helper exited inside its grace window: nothing left to kill."""
-        self.child_exited = True
-
-    def _kill_lingering(self, proc):
-        """A helper that ignored SIGTERM gets killed, once."""
-        if not self.child_exited:
-            proc.force_exit()
-        return GLib.SOURCE_REMOVE
 
 
 class FeedWriter:
@@ -544,11 +286,6 @@ class FeedWriter:
             proc.force_exit()
         return GLib.SOURCE_REMOVE
 
-    def detach(self):
-        """Stop notifying, but let an app that is closing itself exit on its own."""
-        self.on_line = None
-        self.on_exit = None
-
     def _write_next(self):
         if self.writing or not self.pending or self.stdin is None:
             return
@@ -567,7 +304,7 @@ class FeedWriter:
         except GLib.Error as err:
             if self.stdin is not None:
                 # The pipe is gone, so the child is too: end the session (which kills it)
-                # rather than leaving a half-dead session with a checked toggle.
+                # rather than leaving a half-dead one.
                 print("lxlyrics: writing to the app failed: %s" % err)
                 self._finished()
             return
@@ -659,10 +396,9 @@ class FeedWriter:
 class LyricsSession:
     """Maps Rhythmbox playback events onto v2 feed lines."""
 
-    def __init__(self, player, config, on_close_requested, on_exit):
+    def __init__(self, player, app_path, on_exit):
         self.player = player
-        self.config = config
-        self.on_close_requested = on_close_requested
+        self.app_path = app_path
         self.on_exit = on_exit
         self.feed = None
         self.signal_ids = []
@@ -671,11 +407,11 @@ class LyricsSession:
 
     def start(self):
         """Spawn the app and start streaming. False if the app cannot be run."""
-        self.feed = FeedWriter(self.config.app_path, self._app_line, self._app_exited)
+        self.feed = FeedWriter(self.app_path, self._app_line, self._app_exited)
         try:
             self.feed.start()
         except GLib.Error as err:
-            print("lxlyrics: cannot run %s: %s" % (self.config.app_path, err))
+            print("lxlyrics: cannot run %s: %s" % (self.app_path, err))
             self.feed = None
             return False
         self.signal_ids = [
@@ -688,7 +424,7 @@ class LyricsSession:
         self._push_info(self.player.get_playing_entry())
         return True
 
-    def stop(self, kill=True):
+    def stop(self):
         player, self.player = self.player, None
         if player is not None:
             for signal_id in self.signal_ids:
@@ -696,11 +432,7 @@ class LyricsSession:
         self.signal_ids = []
         feed, self.feed = self.feed, None
         if feed is not None:
-            if kill:
-                feed.stop()
-            else:
-                # The app is closing the window itself (§4): let it exit on its own.
-                feed.detach()
+            feed.stop()
 
     def _send(self, message):
         if self.feed is not None:
@@ -723,7 +455,8 @@ class LyricsSession:
             return
         action = message.get("action")
         if action == "close_requested":
-            self.on_close_requested()
+            # Only an app older than the tray icon says this: its window was closed.
+            self.on_exit()
         else:
             # §7: an unknown action ends the session. That covers
             # `get_analyser_data_array`, which §4 forbids from a host that declared
@@ -731,7 +464,7 @@ class LyricsSession:
             self._app_protocol_error("unknown app action %r" % (action,))
 
     def _app_protocol_error(self, reason):
-        """§7: log loudly and end the session — no respawn, no stale toggle state."""
+        """§7: log loudly and end the session, never respawning."""
         if self.feed is not None:
             self.feed.fail(reason)
 
@@ -808,7 +541,12 @@ class LyricsSession:
 
 
 class LxLyrics(GObject.Object, Peas.Activatable):
-    """The activatable: one checkable View-menu action owning one lyrics session."""
+    """The activatable: connected to the lyrics app for as long as it is enabled.
+
+    It has no menu item, shortcut or settings; the app owns all of them. When the app
+    ends the session (a protocol error, or it is gone) the plugin stays idle until it is
+    activated again: it never respawns into the same error.
+    """
 
     __gtype_name__ = "LxLyrics"
 
@@ -816,155 +554,21 @@ class LxLyrics(GObject.Object, Peas.Activatable):
 
     def __init__(self):
         GObject.Object.__init__(self)
-        self.shell = None
-        self.shell_player = None
-        self.shell_window = None
-        self.application = None
-        self.action = None
         self.session = None
-        self.hotkey = None
-        self.config = SessionConfig()
 
     def do_activate(self):
-        shell = self.object
-        self.shell = shell
-        self.shell_player = shell.props.shell_player
-        self.shell_window = shell.props.window
-        self.application = shell.props.application
-        self._add_menu_action()
-        self.config.load()
-        # The shortcut belongs to the plugin, not the session: it must open the window
-        # while no session is running, and a missing helper is not an activation failure.
-        hotkey = HotkeyHelper(self.config.app_path, self._on_toggle)
-        if hotkey.start():
-            self.hotkey = hotkey
-        if self.config.enabled:
-            self._start_session()
-        self._update_action_state()
-
-    def do_deactivate(self):
-        # Stop the session, but remember whether it was on: disabling the plugin in
-        # Rhythmbox's Plugins page is not the same as turning desktop lyrics off.
-        self._stop_session(remember_off=False)
-        hotkey, self.hotkey = self.hotkey, None
-        if hotkey is not None:
-            hotkey.stop()
-        if self.application is not None:
-            self.application.remove_plugin_menu_item(ACTION_PATH, ACTION_ID)
-            self.application.remove_action(ACTION_ID)
-        self.action = None
-        # Holding shell references past deactivate keeps Rhythmbox from exiting.
-        self.application = None
-        self.shell_window = None
-        self.shell_player = None
-        self.shell = None
-
-    def _add_menu_action(self):
-        # `SimpleAction.new()` makes a *stateless* action, and `set_state()` on one is a
-        # no-op (g_simple_action_set_state asserts state_type != NULL), which Rhythmbox
-        # would render as a plain menu item. `new_stateful` is what makes it checkable.
-        self.action = Gio.SimpleAction.new_stateful(
-            ACTION_ID, None, GLib.Variant.new_boolean(False)
-        )
-        self.action.connect("activate", self._on_toggle)
-        self.application.add_action(self.action)
-        self.application.add_plugin_menu_item(
-            ACTION_PATH,
-            ACTION_ID,
-            Gio.MenuItem.new(
-                label=ACTION_LABEL,
-                detailed_action="app.%s" % ACTION_ID,
-            ),
-        )
-
-    def _on_toggle(self, _action=None, _parameter=None):
-        """The View-menu action and the global shortcut share this one switch."""
-        if self.session is None:
-            self._start_session()
-        else:
-            self._stop_session(remember_off=True)
-        self._update_action_state()
-
-    def _update_action_state(self):
-        if self.action is not None:
-            self.action.set_state(GLib.Variant.new_boolean(self.session is not None))
-
-    def _start_session(self):
-        if self.session is not None:
-            return
-        # Re-read: the preferences pane edits the app path outside this instance.
-        self.config.load()
         session = LyricsSession(
-            self.shell_player,
-            self.config,
-            on_close_requested=self._on_close_requested,
-            on_exit=self._on_app_exited,
+            self.object.props.shell_player, configured_app_path(), self._end_session
         )
         if session.start():
             self.session = session
-            self.config.enabled = True
-        else:
-            self.config.enabled = False
-        self.config.save()
 
-    def _stop_session(self, remember_off, kill=True):
+    def do_deactivate(self):
+        # The session holds the shell player, and a reference kept past deactivate keeps
+        # Rhythmbox from exiting.
+        self._end_session()
+
+    def _end_session(self):
         session, self.session = self.session, None
         if session is not None:
-            session.stop(kill=kill)
-        if remember_off:
-            self.config.enabled = False
-            self.config.save()
-        self._update_action_state()
-
-    def _on_close_requested(self):
-        # The user closed the lyric window: it is quitting by itself, so do not kill it.
-        print("lxlyrics: the lyrics window was closed")
-        self._stop_session(remember_off=True, kill=False)
-
-    def _on_app_exited(self):
-        self._stop_session(remember_off=True)
-
-
-class LxLyricsConfig(GObject.Object, PeasGtk.Configurable):
-    """Preferences pane: the executable the adapter spawns."""
-
-    __gtype_name__ = "LxLyricsConfig"
-
-    object = GObject.property(type=GObject.Object)
-
-    def __init__(self):
-        GObject.Object.__init__(self)
-        self.config = SessionConfig()
-        self.app_path_entry = None
-
-    def do_create_configure_widget(self):
-        self.config.load()
-        grid = Gtk.Grid()
-        grid.set_row_spacing(6)
-        grid.set_column_spacing(12)
-        grid.set_border_width(12)
-
-        label = Gtk.Label(label="Lyrics app executable")
-        label.set_halign(Gtk.Align.START)
-
-        self.app_path_entry = Gtk.Entry()
-        self.app_path_entry.set_hexpand(True)
-        self.app_path_entry.set_text(self.config.app_path)
-        self.app_path_entry.connect("changed", self._app_path_changed)
-
-        hint = Gtk.Label(label="The app is started as <executable> %s." % APP_ARGUMENT)
-        hint.set_halign(Gtk.Align.START)
-
-        grid.attach(label, 0, 0, 1, 1)
-        grid.attach(self.app_path_entry, 1, 0, 1, 1)
-        grid.attach(hint, 0, 1, 2, 1)
-        return grid
-
-    def _app_path_changed(self, entry):
-        path = entry.get_text().strip()
-        if path and path != self.config.app_path:
-            self.config.app_path = path
-            self.config.save()
-
-
-GObject.type_register(LxLyricsConfig)
+            session.stop()

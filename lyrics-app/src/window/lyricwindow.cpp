@@ -137,7 +137,7 @@ private:
   ResizeEdge m_edge;
 };
 
-LyricWindow::LyricWindow(DesktopLyricConfig& config, TranslationManager& i18n)
+LyricWindow::LyricWindow(DesktopLyricConfig& config, TranslationManager& i18n, bool hasPlayer)
   : QWidget(nullptr)
   , m_config(config)
   , m_i18n(i18n)
@@ -326,12 +326,9 @@ LyricWindow::LyricWindow(DesktopLyricConfig& config, TranslationManager& i18n)
 
   applyTransparentForMouseEvents();
 
-  // Apply the host-visible conditions at startup: the config is loaded before
-  // the window exists, so desktopLyric.enable=false starts the app with the
-  // window hidden instead of flashing it once. main.cpp's host path calls
-  // this same method INSTEAD of show(), so the hidden state set here survives
-  // startup (show() would have defeated it); only the --demo path shows
-  // unconditionally.
+  // The window starts out hidden or shown by the same rule that governs it later
+  // (the config is loaded before it exists), so a hidden start never flashes.
+  m_hasPlayer = hasPlayer;
   updateHiddenByHostConditions();
 }
 
@@ -453,14 +450,10 @@ void LyricWindow::animateClose()
   if (m_closing)
     return;
   m_closing = true;
-  // The control-bar X path: report the user-initiated close once so the host
-  // (main.cpp wiring) can end its session without respawning the app (§4
-  // close_requested).
-  reportCloseInitiated();
   // The reference closes instantly (no animation); this reuses the
   // reference's own content-fade idiom (#container transition: opacity .3s
   // ease — kFadeAnimationMs OutCubic below) as a deliberate polish: the
-  // content fades to invisible, then the app quits.
+  // content fades to invisible, then the window goes.
   if (qAbs(m_fadeFactor) < 1e-6) {
     emit closeAnimationFinished();
     return;
@@ -471,6 +464,14 @@ void LyricWindow::animateClose()
   connect(m_fadeAnim, &QVariantAnimation::finished, this, &LyricWindow::closeAnimationFinished,
           static_cast<Qt::ConnectionType>(Qt::UniqueConnection | Qt::SingleShotConnection));
   animateFadeTo(0.0);
+}
+
+void LyricWindow::resetClose()
+{
+  m_closing = false;
+  m_fadeAnim->stop();
+  m_fadeFactor = m_shouldBeFaint && !m_hoverOverride ? kFaintFactor : 1.0;
+  applyFade();
 }
 
 void LyricWindow::animateFadeTo(double target)
@@ -656,19 +657,11 @@ void LyricWindow::closeEvent(QCloseEvent* event)
   // quit button) before teardown; the quit-boundary save in the constructor
   // covers event-loop exits that never deliver this event. Idempotent.
   saveBounds();
-  // The WM close / Alt+F4 path: report the user-initiated close once (§4
-  // close_requested). If the animated close already reported it (m_closing),
-  // the once-only guard keeps the host from receiving a second frame.
-  reportCloseInitiated();
+  // spontaneous = the window manager asked (Alt+F4). Qt also closes every window
+  // while the app quits, and that must not switch the lyrics off for next time.
+  if (event->spontaneous())
+    emit closeInitiated();
   QWidget::closeEvent(event);
-}
-
-void LyricWindow::reportCloseInitiated()
-{
-  if (m_closeInitiatedReported)
-    return; // Animated close + WM close in one session: report exactly once.
-  m_closeInitiatedReported = true;
-  emit closeInitiated();
 }
 
 void LyricWindow::mousePressEvent(QMouseEvent* event)
@@ -912,6 +905,14 @@ void LyricWindow::setHostFullscreen(bool isFullscreen)
   updateHiddenByHostConditions();
 }
 
+void LyricWindow::setHasPlayer(bool hasPlayer)
+{
+  if (m_hasPlayer == hasPlayer)
+    return;
+  m_hasPlayer = hasPlayer;
+  updateHiddenByHostConditions();
+}
+
 void LyricWindow::updateHiddenByHostConditions()
 {
   // Reference winLyric/index.ts: the lyric window closes while the MAIN
@@ -919,7 +920,8 @@ void LyricWindow::updateHiddenByHostConditions()
   // leaves; toggling desktopLyric.enable closes/recreates it. In this
   // standalone app the analog of closeWindow()/createWindow() is
   // hide()/show().
-  const bool shouldHide = !m_config.isEnable() || (m_config.isFullscreenHide() && m_hostFullscreen);
+  const bool shouldHide =
+    !m_hasPlayer || !m_config.isEnable() || (m_config.isFullscreenHide() && m_hostFullscreen);
 
   if (shouldHide) {
     // Keep the modeless settings dialog reachable: hiding the parent hides

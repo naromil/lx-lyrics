@@ -3,7 +3,10 @@
  * Copyright (c) 2026 LX Lyrics contributors.
  */
 #include <QFileInfo>
+#include <QLocalServer>
 #include <QProcess>
+#include <QProcessEnvironment>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QtGlobal>
 
@@ -339,7 +342,17 @@ void TestOrphanSweep::quitsWhenParentDies()
   const QFileInfo app(QCoreApplication::applicationDirPath() + QStringLiteral("/lx-lyrics-app"));
   QVERIFY2(app.isExecutable(), qPrintable(app.absoluteFilePath()));
 
+  // Stand in for the running app, so the relay under test connects here instead
+  // of starting a real one.
+  const QTemporaryDir socketDir;
+  QVERIFY(socketDir.isValid());
+  QLocalServer runningApp;
+  QVERIFY(runningApp.listen(socketDir.filePath(QStringLiteral("app.sock"))));
+
   QProcess wrapper;
+  QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+  environment.insert(QStringLiteral("LX_LYRICS_SOCKET"), runningApp.fullServerName());
+  wrapper.setProcessEnvironment(environment);
   // The app's stderr goes to ours, never into an undrained pipe.
   wrapper.setProcessChannelMode(QProcess::ForwardedErrorChannel);
 

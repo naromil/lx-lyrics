@@ -4,7 +4,7 @@
  */
 #include "app/spectrumtransport.h"
 
-#include "host/feedreader.h"
+#include "host/playerhub.h"
 
 #include <QtGlobal>
 
@@ -17,36 +17,36 @@ constexpr double kPhaseStep = 0.05; // 25 fps -> ~1.25 cycles/second
 
 } // namespace
 
-FeedSpectrumTransport::FeedSpectrumTransport(FeedReader* feed, QObject* parent)
+FeedSpectrumTransport::FeedSpectrumTransport(PlayerHub* hub, QObject* parent)
   : SpectrumTransport(parent)
-  , m_feed(feed)
+  , m_hub(hub)
 {
-  connect(m_feed, &FeedReader::analyserDataReceived, this, &SpectrumTransport::frameReceived);
-  connect(m_feed, &FeedReader::infoReceived, this, [this](const TrackSnapshot& info) {
+  connect(m_hub, &PlayerHub::analyserDataReceived, this, &SpectrumTransport::frameReceived);
+  connect(m_hub, &PlayerHub::infoReceived, this, [this](const TrackSnapshot& info) {
     if (m_playing != info.isPlay) {
       m_playing = info.isPlay;
       emit playStateChanged(m_playing);
     }
   });
-  connect(m_feed, &FeedReader::statusReceived, this, [this](const PlaybackSnapshot& status) {
+  connect(m_hub, &PlayerHub::statusReceived, this, [this](const PlaybackSnapshot& status) {
     if (m_playing != status.isPlay) {
       m_playing = status.isPlay;
       emit playStateChanged(m_playing);
     }
   });
-  connect(m_feed, &FeedReader::playReceived, this, [this](qint64) {
+  connect(m_hub, &PlayerHub::playReceived, this, [this](qint64) {
     if (!m_playing) {
       m_playing = true;
       emit playStateChanged(true);
     }
   });
-  connect(m_feed, &FeedReader::pauseReceived, this, [this] {
+  connect(m_hub, &PlayerHub::pauseReceived, this, [this] {
     if (m_playing) {
       m_playing = false;
       emit playStateChanged(false);
     }
   });
-  connect(m_feed, &FeedReader::stopReceived, this, [this] {
+  connect(m_hub, &PlayerHub::stopReceived, this, [this] {
     if (m_playing) {
       m_playing = false;
       emit playStateChanged(false);
@@ -58,7 +58,7 @@ void FeedSpectrumTransport::requestFrame()
 {
   // Suppressed by the reader until the host's hello declared an analyser
   // (protocol §5), so a host without one never sees the request.
-  m_feed->requestAnalyserData();
+  m_hub->requestAnalyserData();
 }
 
 DemoSpectrumTransport::DemoSpectrumTransport(QObject* parent)

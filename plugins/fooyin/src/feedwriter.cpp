@@ -257,8 +257,8 @@ void FeedWriter::onFinished(int code, QProcess::ExitStatus status)
   const bool wasStopping = m_stopping;
 
   // A crash, or a clean exit from a session that violated the protocol, is not
-  // a successful run: report non-zero so the plugin unchecks the toggle
-  // instead of respawning a broken app.
+  // a successful run: report non-zero so the plugin ends
+  // the session instead of respawning a broken app.
   const int reported = (status == QProcess::NormalExit && !m_protocolFailed) ? code : -1;
 
   m_stdoutBuffer.clear();
@@ -328,7 +328,7 @@ void FeedWriter::failProtocol(const QString& reason)
 
   // The session is unusable: end it (a child left writing into a pipe nobody
   // parses would just keep producing garbage). onFinished() then reports the
-  // non-zero status that makes the plugin uncheck its toggle.
+  // non-zero status that makes the plugin end the session.
   m_process->terminate();
   if (!m_process->waitForFinished(kTerminateTimeoutMs))
     m_process->kill();

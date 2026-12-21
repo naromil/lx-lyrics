@@ -254,6 +254,7 @@ void FeedReader::dispatchLine(const QByteArray& line)
       failProtocol(QStringLiteral("invalid hello: %1").arg(error));
       return;
     }
+    m_hostName = host;
     m_spectrum = spectrum;
     m_helloSeen = true;
     qInfo() << "feed: connected to" << (host.isEmpty() ? QStringLiteral("<unnamed host>") : host)

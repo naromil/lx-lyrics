@@ -193,6 +193,8 @@ private slots:
   void closeDuringFaintStillFadesOut();
   void chokePointBlocksHoverFadeUpDuringClose();
   void animateCloseReentryIsNoOp();
+  void closedWindowComesBackFullyDrawn();
+  void hidesWithoutAPlayer();
   void pauseFaintSurvivesLockToggle();
   void pauseFaintSurvivesShowCycle();
   void pauseFaintSurvivesHoverPollWhileLocked();
@@ -1606,6 +1608,41 @@ void TestLyricController::animateCloseReentryIsNoOp()
     QTest::qWait(25);
 
   QCOMPARE(spy.count(), 1);
+}
+
+void TestLyricController::closedWindowComesBackFullyDrawn()
+{
+  // The X button hides the window now instead of quitting, so the fade has to
+  // be undone for the next time the lyrics are shown.
+  AppContext ctx(CliOptions{});
+  ctx.config.loadDefaults();
+  TranslationManager i18n(ctx.config);
+  LyricWindow window(ctx.config, i18n);
+
+  QSignalSpy spy(&window, &LyricWindow::closeAnimationFinished);
+  window.animateClose();
+  QTRY_COMPARE(spy.count(), 1);
+  window.resetClose();
+  QCOMPARE(window.fadeFactor(), 1.0);
+
+  window.animateClose(); // And it can be closed again.
+  QTRY_COMPARE(spy.count(), 2);
+}
+
+void TestLyricController::hidesWithoutAPlayer()
+{
+  AppContext ctx(CliOptions{});
+  ctx.config.loadDefaults();
+  TranslationManager i18n(ctx.config);
+  LyricWindow window(ctx.config, i18n, /*hasPlayer=*/false);
+  QVERIFY(!window.isVisible());
+  window.setHasPlayer(true);
+  QVERIFY(window.isVisible());
+  ctx.config.set(QStringLiteral("desktopLyric.enable"), false);
+  QVERIFY(!window.isVisible());
+  window.setHasPlayer(false);
+  window.setHasPlayer(true); // A player coming back does not undo "hidden".
+  QVERIFY(!window.isVisible());
 }
 
 void TestLyricController::pauseFaintSurvivesLockToggle()

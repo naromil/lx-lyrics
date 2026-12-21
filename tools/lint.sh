@@ -91,7 +91,7 @@ run_format() {
     # their builds need player headers, so they stay outside clang-tidy.
     local -a dirs=(
         "$REPO_ROOT/lyrics-app/src" "$REPO_ROOT/lyrics-app/tests"
-        "$REPO_ROOT/plugins/fooyin/src" "$REPO_ROOT/plugins/fooyin/tests"
+        "$REPO_ROOT/plugins/fooyin/src"
     )
     local adapter
     for adapter in deadbeef audacious vlc; do

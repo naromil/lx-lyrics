@@ -13,10 +13,11 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release)
 endif()
 
-# Widgets only: the feed is stdin/stdout pipes to the parent process, so the
-# WebSocket transport (and Qt Network with it) is gone.
+# Network is for the local socket between the players' relays and the app
+# (QLocalServer); nothing here opens a network connection.
 find_package(Qt6 6.4 REQUIRED COMPONENTS
     Widgets
+    Network
 )
 
 # Lyric acquisition happens in the app now (the host sends the file path), so
@@ -37,9 +38,9 @@ else()
     set(LX_TAGLIB_TARGET TagLib::tag)
 endif()
 
-# The adapters' global-shortcut helper (audacious, DeaDBeeF, VLC, Fooyin).
-# Optional on purpose: an adapter treats a missing helper as "no shortcut" (one
-# log line), so a system without GIO must keep building the app and the plugin.
+# The global-shortcut helper the app starts. Optional on purpose: the app treats
+# a missing helper as "no shortcut" (one log line), so a system without GIO must
+# keep building the app.
 if(PkgConfig_FOUND)
     pkg_check_modules(GIO QUIET IMPORTED_TARGET gio-2.0)
 endif()
@@ -72,12 +73,16 @@ add_executable(lx-lyrics-app
     src/main.cpp
     src/app/appcontext.h
     src/app/clioptions.h
+    src/app/globalhotkey.cpp
+    src/app/globalhotkey.h
     src/app/lyriccontroller.cpp
     src/app/lyriccontroller.h
     src/app/spectrumbridge.cpp
     src/app/spectrumbridge.h
     src/app/spectrumtransport.cpp
     src/app/spectrumtransport.h
+    src/app/traymenu.cpp
+    src/app/traymenu.h
     src/bridge/pausehide.cpp
     src/bridge/pausehide.h
     src/config/desktoplyricconfig.cpp
@@ -94,6 +99,9 @@ add_executable(lx-lyrics-app
     src/engine/lyricselector.h
     src/host/feedreader.cpp
     src/host/feedreader.h
+    src/host/feedrelay.cpp
+    src/host/feedrelay.h
+    src/host/feedsocket.h
     src/host/feedtypes.h
     src/host/orphansweep.cpp
     src/host/orphansweep.h
@@ -101,6 +109,8 @@ add_executable(lx-lyrics-app
     src/host/parentwatch.h
     src/host/pipeio.cpp
     src/host/pipeio.h
+    src/host/playerhub.cpp
+    src/host/playerhub.h
     src/host/tracklyrics.cpp
     src/host/tracklyrics.h
     src/i18n/translationmanager.cpp
@@ -118,12 +128,14 @@ add_executable(lx-lyrics-app
     src/window/lyricwindow.cpp
     src/window/lyricwindow.h
     translations.qrc
+    resources.qrc
 )
 
 target_include_directories(lx-lyrics-app PRIVATE src/)
 
 target_link_libraries(lx-lyrics-app PRIVATE
     Qt6::Widgets
+    Qt6::Network
     ICU::uc
     ZLIB::ZLIB
     ${LX_TAGLIB_TARGET}
@@ -248,6 +260,8 @@ add_executable(lyrics-app-controller-tests
     src/bridge/pausehide.cpp
     src/host/feedreader.cpp
     src/host/feedreader.h
+    src/host/playerhub.cpp
+    src/host/playerhub.h
     src/host/feedtypes.h
     src/host/tracklyrics.cpp
     src/host/tracklyrics.h
@@ -272,6 +286,7 @@ target_include_directories(lyrics-app-controller-tests PRIVATE src/)
 target_link_libraries(lyrics-app-controller-tests PRIVATE
     Qt6::Test
     Qt6::Widgets
+    Qt6::Network
     ICU::uc
     ZLIB::ZLIB
     ${LX_TAGLIB_TARGET}
@@ -291,6 +306,34 @@ target_include_directories(lyrics-app-orphan-tests PRIVATE src/)
 
 target_link_libraries(lyrics-app-orphan-tests PRIVATE
     Qt6::Test
+    Qt6::Network
 )
 
 add_test(NAME orphan COMMAND lyrics-app-orphan-tests)
+
+# Tests for the one-app wiring (docs/protocol.md §2): PlayerHub, which follows
+# the last player to start, and FeedRelay, the process each adapter spawns.
+add_executable(lyrics-app-hub-tests
+    tests/tst_hub.cpp
+    src/host/feedreader.cpp
+    src/host/feedreader.h
+    src/host/feedrelay.cpp
+    src/host/feedrelay.h
+    src/host/feedtypes.h
+    src/host/playerhub.cpp
+    src/host/playerhub.h
+    src/host/tracklyrics.cpp
+    src/host/tracklyrics.h
+)
+
+target_include_directories(lyrics-app-hub-tests PRIVATE src/)
+
+target_link_libraries(lyrics-app-hub-tests PRIVATE
+    Qt6::Test
+    Qt6::Network
+    ICU::uc
+    ZLIB::ZLIB
+    ${LX_TAGLIB_TARGET}
+)
+
+add_test(NAME hub COMMAND lyrics-app-hub-tests)

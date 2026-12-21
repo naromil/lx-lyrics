@@ -1,17 +1,12 @@
 # lx-lyrics VLC adapter
 
-A [VLC](https://www.videolan.org/) interface module (`liblxlyrics_plugin.so`) that owns the
-desktop-lyrics session: it spawns the standalone **lx-lyrics** display as its direct child and
-feeds it the player state over the **protocol v2 stdin/stdout player feed** (`../../docs/protocol.md`).
-The module never reads lyrics — the app owns acquisition (sidecar `.lrc` + embedded tags), parsing
-and rendering.
+A thin [VLC](https://www.videolan.org/) interface module (`liblxlyrics_plugin.so`) that connects the
+player to the **LX Lyrics** app over the **protocol v2 stdin/stdout player feed**
+(`../../docs/protocol.md`). It has no switch or shortcut of its own, and it never reads lyrics: the
+app owns all of that.
 
 It is loaded as a *background interface* with `--extraintf=lxlyrics` (Preferences → Interface →
-"Extra interface modules"), so it runs with or without a GUI and starts with the player. Closing
-the lyric window sends `close_requested`; the adapter ends the session, the app exits on stdin EOF,
-and the module's own "Desktop lyrics" setting turns itself off. The module itself stays loaded, so
-the global shortcut (see [Global shortcut](#global-shortcut)) or the same setting brings the window
-back without restarting VLC.
+"Extra interface modules"), so it runs with or without a GUI and starts with the player.
 
 ## Requirements
 
@@ -34,10 +29,6 @@ back without restarting VLC.
   as C11; the hermetic sources (`feed.c`, `json.c`, `mapper.c`) stay strict C99.
 - `lx-lyrics-app` installed (e.g. by `../../tools/install.sh`), findable on `$PATH` (or set
   `lxlyrics-app-path`).
-- `lx-lyrics-hotkey`, the global-shortcut helper (`../../lyrics-app/src/hotkey/`, built when GIO is
-  present and installed next to `lx-lyrics-app` by `../../tools/install.sh`). It is looked up next
-  to the resolved app, then on `$PATH`; without it the adapter logs one warning and everything
-  except the shortcut works.
 
 ### Upstream facts this module depends on
 
@@ -62,8 +53,7 @@ also checked against the running system.
 | A `file://` URI becomes a local path (with `%XX` decoded) through `vlc_uri2path()`; anything else returns NULL — streams get `path: ""`. | `include/vlc_url.h:58`; `src/text/url.c:241-300` |
 | Fullscreen *is* queryable: the playlist owns a `fullscreen` bool, and the Qt interface mirrors the video output's state onto it. | `src/playlist/engine.c:471`; `modules/gui/qt/input_manager.cpp:1290-1291`, `actions_manager.cpp:146` |
 | **No analyser API is reachable from a plugin.** The only spectrum consumers are `visual` *video-output effect* modules (`modules/visualization/visual/visual.h` is a module-private header), and the installed plugin headers contain no visualisation interface. The handshake therefore always says `spectrum: false`. | `modules/visualization/visual/visual.h`; no `vlc_visualizations.h` among the installed headers *(verified)* |
-| Config values written by a module are persisted: `config_PutInt()` marks the config dirty and VLC saves it to `vlcrc` at exit. | `include/vlc_configuration.h:100`; `src/config/core.c:225-243`; `src/config/file.c:525-540`; `src/libvlc.c:422-423` |
-| Module options appear in **Tools → Preferences → (Show settings: All)** under their category, because that tree walks every *banked* (discovered) module — not only the loaded ones: the module's own node is there with the module never instantiated. | `modules/gui/qt/components/complete_preferences.cpp:87-96`, `:101-178`, `:198-267` *(verified: the node and its two options render with `extraintf` empty)* |
+| Module options appear in **Tools → Preferences → (Show settings: All)** under their category, because that tree walks every *banked* (discovered) module — not only the loaded ones: the module's own node is there with the module never instantiated. | `modules/gui/qt/components/complete_preferences.cpp:87-96`, `:101-178`, `:198-267` *(verified: the node and its options render with `extraintf` empty)* |
 | Plugins are found in `<libdir>/plugins` and in every directory of `$VLC_PLUGIN_PATH`, and the directory is *scanned* at every start (`plugins-scan` defaults to true) — an unknown file is loaded from disk, so **`vlc-cache-gen` is not required** to install one. | `src/modules/bank.c:530-565`, `:469-505`, `:271-303`; `src/libvlc-module.c:2033-2036` |
 | A plugin cannot be an extension instead: extensions are hosted by the Qt interface and are activated from the View menu, and the Lua API they run on gives them at most a unidirectional `io.popen` — one pipe, while the feed needs the child's stdin *and* stdout. | `modules/gui/qt/extensions_manager.cpp:43-66`; `include/vlc_extensions.h:63-81`; `modules/lua/extension.c:830` |
 
@@ -86,21 +76,21 @@ CMake (headers via pkg-config, or explicitly):
 cmake -B build -G Ninja                      # uses pkg-config vlc-plugin
 cmake -B build -G Ninja -DVLC_INCLUDE_DIR=/tmp/vlc-src/include   # or a source checkout
 cmake --build build                          # -> build/liblxlyrics_plugin.so
-ctest --test-dir build                       # hermetic protocol + mapping + shortcut tests, no VLC needed
+ctest --test-dir build                       # hermetic protocol + mapping tests, no VLC needed
 ```
 
 A bare `cmake` configures **Debug** (the same default the app project uses); pass
 `-DCMAKE_BUILD_TYPE=Release` for the plugin you install. The VLC headers are a **hard requirement**
 for the module target (the configure step fails with instructions when they are missing), while the
-three test targets never see a VLC header.
+two test targets never see a VLC header.
 
-Or directly, with the same five sources and the flags VLC's own build uses:
+Or directly, with the same four sources and the flags VLC's own build uses:
 
 ```sh
 cc -std=gnu11 -fPIC -fvisibility=hidden -Wall -Wextra -O2 \
    -DMODULE_STRING='"lxlyrics"' -D__PLUGIN__ -D_FILE_OFFSET_BITS=64 -D_REENTRANT -D_THREAD_SAFE \
    -I/usr/include/vlc/plugins \
-   -shared -o liblxlyrics_plugin.so src/plugin.c src/feed.c src/hotkey.c src/json.c src/mapper.c \
+   -shared -o liblxlyrics_plugin.so src/plugin.c src/feed.c src/json.c src/mapper.c \
    -lvlccore -lpthread
 ```
 
@@ -157,75 +147,28 @@ VLC has to be **restarted** to pick the module up — `extraintf` is read once, 
    `lxlyrics` to the colon-separated list, e.g. `rc:lxlyrics`); then click **Save** and restart VLC.
    "Show settings: **All**" is not optional: VLC's Simple pages are hand-written panels bound to
    literal option names (`config_FindConfig("qt-notification")` and friends), so no out-of-tree
-   module can ever appear on them. In `vlcrc` the same two settings are:
+   module can ever appear on them. In `vlcrc` that, and where the app is, are:
 
    ```ini
    [core]
    extraintf=lxlyrics
 
    [lxlyrics] # Desktop lyrics (lx-lyrics)
-   lxlyrics-enabled=1
    #lxlyrics-app-path=
    ```
 
-   The module's own options are in the same "All" settings tree under **Interface → Main
-   interfaces → "LX Lyrics"** (the module's `set_shortname()`): **Desktop lyrics** and
-   **Path to lx-lyrics-app**, and on the command line as `--lxlyrics-enabled` /
-   `--lxlyrics-app-path` — the boolean takes VLC's bare `--lxlyrics-enabled` /
-   `--no-lxlyrics-enabled` form (`--lxlyrics-enabled=0` is rejected by VLC's option parser).
-2. The lyric window appears while `lxlyrics-enabled` is true. It follows the playing track, the
-   pause/seek/stop state, and VLC's fullscreen state (with `desktopLyric.fullscreenHide` the app
-   hides itself while VLC is fullscreen). The global shortcut flips the same state (see
-   [Global shortcut](#global-shortcut)).
-3. **Closing the lyric window** (its control-bar close button or the WM close) sends
-   `close_requested`: the adapter ends the session, the app quits, and `lxlyrics-enabled` is turned
-   **off** — persisted, so a later VLC start does not bring the window back unasked. The module
-   itself stays loaded and idle, and nothing respawns on a playback event.
-4. **To bring it back**, press the global shortcut, or set `lxlyrics-enabled` to true again
-   (Preferences → All → Interface → "Desktop lyrics", or `lxlyrics-enabled=1` in `vlcrc`). The
-   session thread re-reads the key every 500 ms, so a preferences save takes effect without a
-   restart. Only loading or unloading the **module** needs a restart: `extraintf` modules are
-   created once during libvlc startup (`src/interface/interface.c:198`).
+2. The lyrics window follows whichever player started playing last, and everything about it is the
+   app's: show or hide it with the global shortcut (`Ctrl+Alt+L` unless the desktop assigned another),
+   its close button or the tray icon, and find the settings in the tray icon's menu.
+   With `desktopLyric.fullscreenHide` the window also hides while VLC is fullscreen.
+
+The module is connected for as long as VLC runs. If the app refuses the connection (a protocol error)
+or cannot be started, the module logs it and stays idle until VLC starts again; it never retries into
+the same error.
 
 | Config key | Default | Meaning |
 |---|---|---|
-| `lxlyrics-enabled` | `1` | **The lyrics window should be showing.** The shortcut and the preferences checkbox flip it; a session that ends on its own turns it off and a VLC shutdown keeps it. Re-read every 500 ms while the module is loaded. |
-| `lxlyrics-app-path` | *(empty)* | Path to `lx-lyrics-app`; empty means "search `$PATH`". |
-
-## Global shortcut
-
-VLC exposes no hotkey API an out-of-tree interface module can use, so the key never passes through
-the host and the module carries no portal/D-Bus code. `Open()` spawns `lx-lyrics-hotkey` (built from
-`../../lyrics-app/src/hotkey/`, installed next to `lx-lyrics-app`) with the write end of a pipe on
-**fd 3** and reads a private one-line protocol: `ready <trigger>` once the binding exists,
-`unavailable <reason>` when it does not, and `toggle` for every press. The helper's reader thread
-only sets a mutex-guarded flag and signals the session thread; the **session thread** flips
-`lxlyrics-enabled` and spawns/stops the app in its poll loop, so no VLC state is touched from the
-helper thread. The helper starts with the module — whether the window is wanted or not — and is
-reaped in `Close()`.
-
-The helper is spawned from `Open()`, i.e. VLC's own thread, not from the session thread:
-`vlc_clone()` blocks `SIGHUP`/`SIGINT`/`SIGQUIT`/`SIGTERM`/`SIGPIPE` around `pthread_create()`, and
-a child inherits that mask through `exec()` (see *The trap worth knowing about*). A helper spawned
-from the session thread would ignore the SIGTERM that `lx_hotkey_stop()` sends; the feed's child
-resets its mask itself, the hotkey transport does not.
-
-The helper holds the key through the XDG desktop portal
-(`org.freedesktop.portal.GlobalShortcuts`). The module asks for **`CTRL+ALT+L`** as the
-`preferred_trigger`; the desktop assigns the real combination and reports it back, and the adapter
-logs `global shortcut bound to <trigger>`.
-
-**The app id comes from the systemd user unit.** The portal only accepts a shortcut for a caller
-whose unit is named `app-<app-id>@<uuid>.service`. A player started from the KDE launcher has one;
-a player started from a terminal has none, so the portal answers
-`org.freedesktop.portal.Error.NotAllowed: An app id is required`. The helper reports
-`unavailable ...` on the pipe and exits 0 — a normal outcome, not a failure: the adapter logs it
-once, the shortcut is simply absent, and the preferences and the window keep working.
-
-**Re-binding.** `CTRL+ALT+L` is only the *preferred* trigger offered when the helper starts. The
-binding belongs to the desktop: open **System Settings → Shortcuts** (KDE), find VLC under its own
-application group, and change or clear the key there. The helper exits with VLC; the binding is
-re-established on the next start.
+| `lxlyrics-app-path` | *(empty)* | Path to `lx-lyrics-app`; empty means "search `$PATH`". Written by `../../tools/install.sh`; also under **Interface → Main interfaces → "LX Lyrics"** with "Show settings: All". |
 
 ## How the session works
 
@@ -274,26 +217,19 @@ re-established on the next start.
   deliberately does not use it — the app recomputes the active line from the position anyway). A
   seek smaller than the tolerance needs no message either: the periodic `set_status` carries the
   absolute position.
-- **App→host parsing is strict** (protocol §4/§7): exactly `close_requested`, which ends the session
-  and never respawns. `get_analyser_data_array` is a **protocol error** here, not an action to
+- **App→host parsing is strict** (protocol §4/§7). `get_analyser_data_array` is a **protocol error** here, not an action to
   ignore: §4 forbids the request from a host that declared `spectrum: false` (the same call the
   Rhythmbox adapter makes). A missing/unsupported `v`, an unknown action, a malformed payload or a
   line over 1 MiB is logged loudly and ends the session — the app's stdin is closed so it quits on
-  EOF, the key is turned off, and nothing is respawned. A line that is not a JSON object is skipped
+  EOF, and nothing is respawned. A line that is not a JSON object is skipped
   *loudly* (one bounded log line) and the session continues.
 - **Threading and lifetimes.** VLC's main thread runs `Open()`/`Close()` (`intf_Create()` at
   `src/interface/interface.c:71`, `intf_DestroyAll()` at `:238`). `Open()` starts the adapter's
-  **session thread**, which owns the child: it spawns the app, runs one session at a time, and —
-  because `lx_feed_stop()` joins the feed's reader thread — is also the only thread that stops it
-  (`src/feed.h`); keeping that off VLC's main thread is what stops a slow app from blocking VLC.
-  Between sessions the thread waits on a condition with a 500 ms timeout, and that timeout is the
-  poll which re-reads `lxlyrics-enabled`, so a preferences write reaches an already-loaded module.
-  The helper's **reader thread** only sets `toggle_requested` under the session lock and signals; the
-  session thread consumes it, flips the key, and spawns/stops the child. The feed's **reader
-  thread** runs the sampler and the end-of-session callbacks and touches VLC only through the
-  thread-safe getters above; the mapper belongs to it alone. `Close()` sets `quit_requested`, stops
-  the helper and joins the session thread; the wanted state is kept then, while a session that
-  ended by itself turned the key off earlier.
+  **session thread**, which spawns the child and — because `lx_feed_stop()` joins the feed's reader
+  thread — is also the only thread that stops it (`src/feed.h`); keeping that off VLC's main thread is
+  what stops a slow child from blocking VLC. Then it waits until `Close()` or the feed ends the
+  session. The feed's **reader thread** runs the sampler and the end-of-session callbacks and touches
+  VLC only through the thread-safe getters above; the mapper belongs to it alone.
 - **No lyric logic anywhere.** The module sends `path` + display metadata and leaves the lyric keys
   empty; acquisition, parsing, selection and rendering are the app's (`docs/protocol.md` §1).
 
@@ -310,24 +246,20 @@ without leaking a descriptor, that a wedged app which ignores `SIGTERM` is still
 that the app is spawned with an **empty signal mask** even when the spawning thread carries VLC's.
 `tests/mapper_test.c` covers the mapping decisions: prime, steady playback, metadata edit, track
 change, pause/resume/stop, the seek heuristic (tolerance edges, backwards clock, doubled/halved and
-invalid rates), fullscreen changes and stream inputs. `tests/hotkey_test.c` compiles `hotkey.c` on
-its own and drives it with `/bin/sh` stand-ins that speak the helper protocol on fd 3
-(`--pipe-fd`, `ready`/`unavailable` status lines, repeated `toggle` presses, a helper that never
-answers, a missing/throwing helper, stop while the reader is busy).
+invalid rates), fullscreen changes and stream inputs.
 
 No VLC, player or display server is needed:
 
 ```sh
 cmake -B build -G Ninja && cmake --build build
-ctest --test-dir build --output-on-failure   # feed_test + mapper_test + hotkey_test
+ctest --test-dir build --output-on-failure   # feed_test + mapper_test
 ```
 
 The concurrency cases (a writer hammering a session that is stopped from another thread; the
-spawning thread carrying VLC's signal mask; hotkey stop while the reader is mid-line) are worth
+spawning thread carrying VLC's signal mask) are worth
 running under sanitizers: `-DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"`
 plus the matching `CMAKE_EXE_LINKER_FLAGS`/`CMAKE_SHARED_LINKER_FLAGS`; they report a
-heap-use-after-free if a session object is freed while a writer still holds a reference to it. All
-three suites pass clean that way.
+heap-use-after-free if a session object is freed while a writer still holds a reference to it.
 
 ## Live end-to-end
 
@@ -339,30 +271,8 @@ VLC_PLUGIN_PATH=/tmp/lx-vlc-plugins QT_QPA_PLATFORM=offscreen vlc \
     /tmp/lx-smoke-track.flac
 ```
 
-Observed with 3.0.23 (the app is at `~/.local/bin/lx-lyrics-app`; its stderr is VLC's stderr, so its
-own log lines appear inline):
-
-```
-lxlyrics interface: starting the desktop-lyrics session (/home/naromil/.local/bin/lx-lyrics-app)
-feed: connected to "vlc" spectrum: false
-feed: track "<unknown>" "" "" playing: false lyric chars: 0
-feed: track "lx-smoke-track.flac" "" "[/tmp/lx-smoke-track.flac]" playing: true lyric chars: 0
-```
-
-— the module was selected by name, spawned the app as its child, and pushed the track with its
-decoded local path and `isPlay: true` as soon as playback started. Closing the window (or killing
-the app) then produced:
-
-```
-lxlyrics interface: ending the session (the lyric window was closed)
-lxlyrics interface: desktop lyrics are off; press the shortcut to show the window again
-```
-
-and `vlcrc` gained `[lxlyrics] lxlyrics-enabled=0` — the honest off state for the *window*, while
-the module stays loaded: the shortcut (or setting the key back on) starts a new session without
-restarting VLC. Starting VLC again with the key at `0` loads the module with the window hidden and
-spawns nothing (the helper still starts, so the shortcut can open it); a normal VLC shutdown stops
-the child and leaves the key unchanged for the next start.
+The module logs `connected to the lyrics app (…)`, and the app's log (`~/.cache/lx-lyrics/app.log` when
+a player started it) shows `feed: connected to "vlc"` followed by the track with its decoded local path.
 
 Two environment notes from that run: VLC 3.0.23 with `-I dummy` does not exit by itself after the
 playlist ends on this box (the same command *without* the plugin behaves identically — verified), so

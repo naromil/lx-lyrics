@@ -43,7 +43,7 @@ class LyricWindow : public QWidget {
   Q_OBJECT
 
 public:
-  explicit LyricWindow(DesktopLyricConfig& config, TranslationManager& i18n);
+  explicit LyricWindow(DesktopLyricConfig& config, TranslationManager& i18n, bool hasPlayer = true);
 
   // Reference body { opacity: .8 } dimming (App.vue). Applied per component:
   // the renderer's per-line blit dims non-active lines while the active line
@@ -93,13 +93,15 @@ public:
   // updateHiddenByHostConditions().
   void setHostFullscreen(bool isFullscreen);
 
+  // Whether a player is connected: with none there are no lyrics to show, so the
+  // window stays hidden until one is.
+  void setHasPlayer(bool hasPlayer);
+
   // Recomputes whether the window may be visible from the host-visible
-  // conditions — desktopLyric.enable off, or desktopLyric.fullscreenHide
+  // conditions — no player, desktopLyric.enable off, or desktopLyric.fullscreenHide
   // while the host main window is fullscreen (m_hostFullscreen) — and
   // hides/shows it accordingly (the standalone analog of the reference
-  // closeWindow()/createWindow(), winLyric/index.ts). Public so main.cpp can
-  // apply the same rule at startup instead of show()ing a window that must
-  // stay hidden (enable=false, or the host already fullscreen).
+  // closeWindow()/createWindow(), winLyric/index.ts).
   void updateHiddenByHostConditions();
 
   // Lyric offset nudge step (ms) for the Ctrl+Up / Ctrl+Down shortcuts.
@@ -114,18 +116,12 @@ public:
   static QString lyricOffsetText(const TranslationManager& i18n, qint64 offsetMs);
 
 signals:
-  // Emitted when the fade-out close animation completes (the content has
-  // reached opacity 0.0); main.cpp quits the app in response. WM/session
-  // closes and a host EOF stay instant and never emit it.
+  // The X button's fade-out finished (the content has reached opacity 0.0).
+  // main.cpp hides the window and calls resetClose(), or quits the demo.
   void closeAnimationFinished();
 
-  // The user/application initiated a window close: the control-bar X button
-  // (through animateClose) or a WM close / Alt+F4 (through closeEvent).
-  // Emitted at most once per session (m_closeInitiatedReported guard);
-  // main.cpp forwards it to the player as §4 close_requested so the player
-  // ends its session WITHOUT respawning the app, unless the player itself
-  // already ended the session (stdin EOF). Not emitted by quit-time
-  // boundaries that never pass a user close (host shutdown, app shutdown).
+  // The user closed the window through the window manager (Alt+F4). Never
+  // emitted when the app itself closes its windows on the way out.
   void closeInitiated();
 
   // Keyboard lyric-offset nudge: Ctrl+Up asks for +kLyricOffsetStepMs (lyrics
@@ -145,12 +141,15 @@ public slots:
   // per-track reset) so the settings dialog shows the live value.
   void setLyricOffset(qint64 offsetMs);
 
-  // Fade-out close: animate the content fade to 0.0 over the usual
-  // kFadeAnimationMs, then emit closeAnimationFinished() (which quits the
-  // app in main.cpp). Idempotent via the m_closing guard; public so the
-  // controller tests can drive it directly. Once closing, hover/pause fades
-  // are ignored (faint/unfaint early-exit on m_closing).
+  // The X button: animate the content fade to 0.0 over the usual
+  // kFadeAnimationMs, then emit closeAnimationFinished(). Idempotent via the
+  // m_closing guard; public so the controller tests can drive it directly.
+  // Once closing, hover/pause fades are ignored (faint/unfaint early-exit).
   void animateClose();
+
+  // Ends the closed state after animateClose(), so the window comes back fully
+  // drawn the next time it is shown.
+  void resetClose();
 
 protected:
   // Hover-poll tick: sample the cursor against frameGeometry() and update the
@@ -203,11 +202,6 @@ private:
   // into the pane paint and the container opacity effect.
   void animateFadeTo(double target);
   void applyFade();
-
-  // Once-only close-origin report (closeInitiated): the control-bar close and
-  // a WM close may both run in one session (animated close followed by the
-  // WM teardown); the host must receive exactly one close_requested.
-  void reportCloseInitiated();
 
   // Pane-fill fade (parity item 1): animates m_paneAlpha between 0.2 and 0.0
   // so the pane background goes fully transparent while the window is locked
@@ -274,9 +268,6 @@ private:
   bool m_shouldBeFaint = false; // Either source active (pause || hover).
   bool m_hoverOverride = false; // Mouse is over while faint is active.
   bool m_closing = false;       // Close animation started (X button).
-  // closeInitiated already reported once (animated close + WM close must not
-  // send the host two close_requested frames).
-  bool m_closeInitiatedReported = false;
 
   QVariantAnimation* m_paneAnim = nullptr;
   double m_paneAlpha = 0.2; // Pane fill alpha: 0.2 normal / 0.0 locked.
@@ -289,4 +280,5 @@ private:
   // Host main window is fullscreen (protocol set_fullscreen). Consumed by
   // updateHiddenByHostConditions under desktopLyric.fullscreenHide.
   bool m_hostFullscreen = false;
+  bool m_hasPlayer = true;
 };

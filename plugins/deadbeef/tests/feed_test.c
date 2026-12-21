@@ -394,7 +394,7 @@ static int open_fd_count(void)
 }
 
 /* A session owns four pipe ends and a child process: a leak here would
- * accumulate one per toggle for the player's whole lifetime. */
+ * accumulate one per session for the player's whole lifetime. */
 static void test_no_fd_leak(const char* script, const char* log_path)
 {
   setenv("LX_STUB_LOG", log_path, 1);

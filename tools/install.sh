@@ -4,7 +4,7 @@
 # machine, then point every adapter at the installed lyrics app so no path has
 # to be typed in by hand.
 #
-#   ./tools/install.sh [--player NAME]... [--prefix DIR] [--no-autospawn] [--help]
+#   ./tools/install.sh [--player NAME]... [--prefix DIR] [--help]
 #
 # With no --player flag the script installs every adapter whose player it finds
 # on this machine; repeat --player NAME to pick adapters explicitly, or pass
@@ -16,15 +16,16 @@
 # $HOME/.local) and every plugin goes to its own player's plugin directory:
 #
 #   lyrics-app  <prefix>/bin/lx-lyrics-app                            (built here)
-#               <prefix>/bin/lx-lyrics-hotkey (the audacious global shortcut)
+#               <prefix>/bin/lx-lyrics-hotkey (its global shortcut)
+#               <data>/applications/io.github.naromil.LxLyrics.desktop + icon
 #   fooyin      $HOME/.local/lib/fooyin/plugins/fyplugin_lxlyrics.so  (built here)
-#               fooyin.conf [LxLyrics] AppPath / RememberState         (patched)
+#               fooyin.conf [LxLyrics] AppPath                         (patched)
 #   deadbeef    $HOME/.local/lib/deadbeef/ddb_lxlyrics.so             (built here)
 #               deadbeef config lxlyrics.app_path                     (patched)
 #   rhythmbox   <data>/rhythmbox/plugins/lxlyrics/                     (copied)
 #               lx-lyrics/rhythmbox.conf [lx-lyrics] app-path          (patched)
 #   audacious   <audacious plugin dir>/General/lxlyrics.so            (built here)
-#               audacious config [lx-lyrics] app_path / remember_state (patched)
+#               audacious config [lx-lyrics] app_path                  (patched)
 #   quodlibet   <config>/quodlibet/plugins/lxlyrics.py                 (copied)
 #               quodlibet config [plugins] lxlyrics_app_path          (patched)
 #   vlc         <vlc plugin dir>/liblxlyrics_plugin.so                (built here)
@@ -47,15 +48,6 @@
 # adapter installs regardless; the missing loader is reported as a warning naming
 # the file to provision (plugins/rhythmbox/README.md).
 #
-# --no-autospawn writes each player's "do not start the lyrics session on your
-# own" state: fooyin RememberState=false, deadbeef lxlyrics.enabled=0, rhythmbox
-# enabled=false, `lxlyrics` dropped from Quod Libet's active_plugins, vlc
-# lxlyrics-enabled=0, audacious `[lx-lyrics] remember_state=FALSE`. Audacious
-# still ships the plugin disabled (its enable toggle *is* the session switch, and
-# the plugin declares enabled_by_default=false); remember_state=FALSE makes an
-# enabled plugin drop that state again at the next player start instead of
-# restoring a session there.
-#
 # Adapters whose destination directory is root-owned (a distro Audacious, a
 # system VLC plugin dir) are not installed by this script: the exact `sudo
 # install` command is printed and the script exits non-zero, with the other
@@ -73,10 +65,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_PROJECT="lyrics-app"
 APP_DIR="$REPO_ROOT/$APP_PROJECT"
 APP_BINARY_NAME="lx-lyrics-app"
-# Built only when gio-2.0 is present (the helper target is optional); the
-# audacious adapter then logs that the global shortcut is unavailable.
+# Built only when gio-2.0 is present (the helper target is optional); without it
+# the app works, minus the global shortcut.
 APP_HELPER_BINARY_NAME="lx-lyrics-hotkey"
 BUILD_TYPE="Release"
+# The app's desktop id. The desktop's shortcut portal looks the desktop file up
+# by it, so without the file there is no global shortcut.
+APP_ID="io.github.naromil.LxLyrics"
 
 ALL_PLAYERS=(fooyin deadbeef rhythmbox audacious quodlibet vlc)
 
@@ -101,7 +96,6 @@ deadbeef_include_dir=""
 audacious_include_dir=""
 vlc_include_dir=""
 
-want_remember_state=1
 declare -A player_wanted=()
 player_auto=0
 
@@ -136,7 +130,7 @@ note() {
 
 usage() {
     cat <<'EOF'
-usage: ./tools/install.sh [--player NAME]... [--prefix DIR] [--no-autospawn] [--help]
+usage: ./tools/install.sh [--player NAME]... [--prefix DIR] [--help]
 
   Without --player, every adapter whose player is installed on this machine is
   installed, together with the lyrics app all of them need.
@@ -146,9 +140,6 @@ usage: ./tools/install.sh [--player NAME]... [--prefix DIR] [--no-autospawn] [--
                   flag for several adapters.
   --prefix DIR    install the app under DIR/bin (default: $HOME/.local); each
                   adapter's plugin still goes to that player's plugin directory
-  --no-autospawn  write each player's "do not start the lyrics session on your
-                  own" state (see the header of this script); players without
-                  such a state are reported and left alone
   --deadbeef-include DIR
   --audacious-include DIR
   --vlc-include DIR
@@ -174,8 +165,8 @@ usage: ./tools/install.sh [--player NAME]... [--prefix DIR] [--no-autospawn] [--
 
 The lyrics app is always installed, since every adapter needs it.
 
-Each adapter also points its player at the installed binary; the summary names
-the configuration surface that holds the switch and the app path in that player.
+Each adapter also points its player at the installed binary. Everything else is
+set in the app: its tray icon has the settings.
 
 Rhythmbox's plugin only loads through libpeas's Python 3 loader; when it is
 missing (Arch ships libpeas without it) the install continues and a warning names
@@ -263,10 +254,6 @@ while [ $# -gt 0 ]; do
             usage
             exit 0
             ;;
-        --no-autospawn)
-            want_remember_state=0
-            shift
-            ;;
         --player|--player=*|--prefix|--prefix=*|--deadbeef-include|--deadbeef-include=*|\
         --audacious-include|--audacious-include=*|--vlc-include|--vlc-include=*|\
         --fooyin-plugin-dir|--fooyin-plugin-dir=*|\
@@ -318,11 +305,6 @@ fi
 bin_dir="$prefix/bin"
 app_path="$bin_dir/$APP_BINARY_NAME"
 helper_path="$bin_dir/$APP_HELPER_BINARY_NAME"
-
-remember_value=false
-if [ "$want_remember_state" -eq 1 ]; then
-    remember_value=true
-fi
 
 # --- Pre-flight checks ---------------------------------------------------------
 
@@ -475,12 +457,11 @@ copy_file() {
         copy_pending=1
         return 0
     fi
-    if ! cp "$src" "$dest"; then
+    # Beside it, then over it: the app is usually running, and a running binary
+    # cannot be written to.
+    if ! install -m "$mode" "$src" "$dest.new" || ! mv -f "$dest.new" "$dest"; then
+        rm -f "$dest.new"
         copy_error="cannot copy $name to $dest"
-        return 1
-    fi
-    if ! chmod "$mode" "$dest"; then
-        copy_error="cannot set the mode of $dest"
         return 1
     fi
     return 0
@@ -592,38 +573,6 @@ ini_set_key() {
     mv -f "$tmp" "$file" || die "failed to replace $file"
 }
 
-# ini_del_key FILE SECTION KEY — drops the key and its continuation lines.
-ini_del_key() {
-    local file="$1" section="$2" key="$3"
-    local tmp="$file.tmp.$$"
-
-    awk -v section="$section" -v key="$key" "$INI_AWK_FUNCS"'
-        BEGIN { in_section = 0; skip_value = 0 }
-        {
-            header = section_of($0)
-            if (header != "") {
-                in_section = (header == section)
-                skip_value = 0
-                print
-                next
-            }
-            if (skip_value) {
-                if ($0 ~ /^[ \t]/)
-                    next
-                skip_value = 0
-            }
-            if (in_section && key_of($0) == key) {
-                skip_value = 1
-                next
-            }
-            print
-        }
-    ' "$file" > "$tmp" || die "failed to update $file"
-
-    chmod --reference="$file" "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$file" || die "failed to replace $file"
-}
-
 # ini_get_key FILE SECTION KEY — the last value in the section, or nothing.
 ini_get_key() {
     local file="$1" section="$2" key="$3"
@@ -728,13 +677,6 @@ verify_ini_value() {
         || die "$file: [$section] $key must be '$expected', found '$actual'"
 }
 
-verify_ini_absent() {
-    local file="$1" section="$2" key="$3" actual
-    actual="$(ini_get_key "$file" "$section" "$key")"
-    [ -z "$actual" ] \
-        || die "$file: [$section] $key is obsolete and must be gone, found '$actual'"
-}
-
 verify_kv_value() {
     local file="$1" key="$2" expected="$3" actual
     actual="$(kv_get_key "$file" "$key")"
@@ -758,24 +700,15 @@ install_player_fooyin() {
     }
 
     local conf="$config_home/fooyin/fooyin.conf"
-    step "Configuring Fooyin: [LxLyrics] AppPath=$app_path RememberState=$remember_value"
+    step "Configuring Fooyin: [LxLyrics] AppPath=$app_path"
     warn_if_running fooyin "$conf"
     prepare_config_file "$conf"
     ini_set_key "$conf" "[LxLyrics]" AppPath "$app_path"
-    ini_set_key "$conf" "[LxLyrics]" RememberState "$remember_value"
-    # The plugin keys its startup restore on a single [LxLyrics] block; a stale
-    # AutoSpawn= line from the old plugin option must not survive the migration.
-    ini_del_key "$conf" "[LxLyrics]" AutoSpawn
     verify_ini_value "$conf" "[LxLyrics]" AppPath "$app_path"
-    verify_ini_value "$conf" "[LxLyrics]" RememberState "$remember_value"
-    verify_ini_absent "$conf" "[LxLyrics]" AutoSpawn
 
     summary_add_path fooyin "$fooyin_plugin_dir/fyplugin_lxlyrics.so"
-    summary_add "" "fooyin.conf [LxLyrics] AppPath / RememberState=$remember_value"
-    next_steps_add fooyin "restart Fooyin, then View -> Desktop Lyrics"
-    if [ "$want_remember_state" -eq 1 ]; then
-        next_steps_add "" "a fresh install stays off until that first toggle; later sessions restore it"
-    fi
+    summary_add "" "fooyin.conf [LxLyrics] AppPath"
+    next_steps_add fooyin "restart Fooyin"
 }
 
 install_player_deadbeef() {
@@ -789,25 +722,16 @@ install_player_deadbeef() {
         return 1
     }
 
-    local conf="$config_home/deadbeef/config" state=""
-    [ "$want_remember_state" -eq 0 ] && state=" lxlyrics.enabled=0"
-    step "Configuring DeaDBeeF: lxlyrics.app_path=$app_path$state"
+    local conf="$config_home/deadbeef/config"
+    step "Configuring DeaDBeeF: lxlyrics.app_path=$app_path"
     warn_if_running deadbeef "$conf"
     prepare_config_file "$conf"
     kv_set_key "$conf" "lxlyrics.app_path" "$app_path"
-    if [ "$want_remember_state" -eq 0 ]; then
-        # The wanted state is restored at player start; 0 keeps the session off.
-        kv_set_key "$conf" "lxlyrics.enabled" 0
-    fi
     verify_kv_value "$conf" "lxlyrics.app_path" "$app_path"
-    if [ "$want_remember_state" -eq 0 ]; then
-        verify_kv_value "$conf" "lxlyrics.enabled" 0
-    fi
 
     summary_add_path deadbeef "$deadbeef_plugin_dir/ddb_lxlyrics.so"
     summary_add "" "deadbeef config lxlyrics.app_path"
-    next_steps_add deadbeef "restart DeaDBeeF, then View -> LX Lyrics"
-    next_steps_add "" "the app path is in Preferences -> Plugins -> LX Lyrics"
+    next_steps_add deadbeef "restart DeaDBeeF"
 }
 
 # peas_libdir — the library directory libpeas lives in, read from the library
@@ -873,24 +797,15 @@ install_player_rhythmbox() {
         return 1
     fi
 
-    local state=""
-    [ "$want_remember_state" -eq 0 ] && state=" enabled=false"
-    step "Configuring Rhythmbox: [lx-lyrics] app-path=$app_path$state"
+    step "Configuring Rhythmbox: [lx-lyrics] app-path=$app_path"
     warn_if_running rhythmbox "$conf"
     prepare_config_file "$conf"
     ini_set_key "$conf" "[lx-lyrics]" app-path "$app_path"
-    if [ "$want_remember_state" -eq 0 ]; then
-        # The session state the plugin remembers across starts.
-        ini_set_key "$conf" "[lx-lyrics]" enabled false
-    fi
     verify_ini_value "$conf" "[lx-lyrics]" app-path "$app_path"
-    if [ "$want_remember_state" -eq 0 ]; then
-        verify_ini_value "$conf" "[lx-lyrics]" enabled false
-    fi
 
     summary_add_path rhythmbox "$plugin_dir"
     summary_add "" "rhythmbox.conf [lx-lyrics] app-path"
-    next_steps_add rhythmbox "restart Rhythmbox (the plugin enables itself), then View -> LX Lyrics"
+    next_steps_add rhythmbox "restart Rhythmbox (the plugin enables itself)"
 }
 
 # Audacious scans <PluginDir>/General, where PluginDir is the compiled-in
@@ -921,7 +836,7 @@ audacious_plugin_dir_default() {
 }
 
 install_player_audacious() {
-    local extra=() dest_dir conf state=""
+    local extra=() dest_dir conf
     [ -n "$audacious_include_dir" ] && extra=("-DAUDACIOUS_INCLUDE_DIR=$audacious_include_dir")
     build_adapter audacious "plugins/audacious" "$REPO_ROOT/plugins/audacious" "lxlyrics.so" "${extra[@]}" || return 1
 
@@ -940,26 +855,15 @@ install_player_audacious() {
     }
 
     conf="$config_home/audacious/config"
-    [ "$want_remember_state" -eq 0 ] && state=" remember_state=FALSE"
-    step "Configuring Audacious: [lx-lyrics] app_path=$app_path$state"
+    step "Configuring Audacious: [lx-lyrics] app_path=$app_path"
     warn_if_running audacious "$conf"
     prepare_config_file "$conf"
     ini_set_key "$conf" "[lx-lyrics]" app_path "$app_path"
     verify_ini_value "$conf" "[lx-lyrics]" app_path "$app_path"
-    if [ "$want_remember_state" -eq 0 ]; then
-        # Uppercase because that is what aud_set_bool() writes and what
-        # aud_get_bool() compares against (config.cc:420-427); the key's absence
-        # means "remember" (the plugin registers TRUE as its default).
-        ini_set_key "$conf" "[lx-lyrics]" remember_state FALSE
-        verify_ini_value "$conf" "[lx-lyrics]" remember_state FALSE
-        note "Audacious: remember_state=FALSE — an enabled plugin will not"
-        note "restore a session at the next player start."
-    fi
 
     summary_add_path audacious "$dest_dir/lxlyrics.so"
     summary_add "" "audacious config [lx-lyrics] app_path"
-    next_steps_add audacious "restart Audacious, then Settings -> Plugins -> LX Lyrics"
-    next_steps_add "" "the settings icon on that row sets the app path"
+    next_steps_add audacious "restart Audacious, then tick LX Lyrics in Settings -> Plugins (once)"
 }
 
 install_player_quodlibet() {
@@ -976,20 +880,18 @@ install_player_quodlibet() {
         player_failed quodlibet "python3 is required to edit $conf"
         return 1
     fi
-    local state=""
-    [ "$want_remember_state" -eq 0 ] && state=" (and off Quod Libet's active_plugins)"
-    step "Configuring Quod Libet: [plugins] lxlyrics_app_path=$app_path$state"
+    step "Configuring Quod Libet: [plugins] lxlyrics_app_path=$app_path"
     warn_if_running quodlibet "$conf"
     prepare_config_file "$conf"
     # Quod Libet's own config library writes its config (RawConfigParser:
     # `key = value`, multi-line values as tab-indented continuation lines), so
     # the file is edited through it instead of by hand.
-    if ! python3 - "$conf" "$app_path" "$want_remember_state" <<'PY'; then
+    if ! python3 - "$conf" "$app_path" <<'PY'; then
 import sys
 
 from quodlibet import config
 
-conf_path, app_path, no_autospawn = sys.argv[1:4]
+conf_path, app_path = sys.argv[1:3]
 
 config.init(conf_path)
 try:
@@ -1000,15 +902,6 @@ except Exception:
 # `PluginConfigMixin` derives the option from PLUGIN_ID ("lxlyrics").
 config.set("plugins", "lxlyrics_app_path", app_path)
 
-if no_autospawn == "0":
-    # An enabled plugin *is* a running session in Quod Libet, so staying off
-    # means staying out of the active list.
-    active = [p for p in config.get("plugins", "active_plugins", "").splitlines() if p]
-    kept = [p for p in active if p != "lxlyrics"]
-    if kept != active:
-        config.set("plugins", "active_plugins", "\n".join(kept))
-        print("    removed lxlyrics from [plugins] active_plugins")
-
 config.save()
 PY
         player_failed quodlibet "could not edit $conf with Quod Libet's own config library"
@@ -1018,8 +911,7 @@ PY
 
     summary_add_path quodlibet "$plugin_dir/lxlyrics.py"
     summary_add "" "quodlibet config [plugins] lxlyrics_app_path"
-    next_steps_add quodlibet "restart Quod Libet, then File -> Plugins -> LX Lyrics"
-    next_steps_add "" "its pane sets the app path (the Plugins window is under File, not Music)"
+    next_steps_add quodlibet "restart Quod Libet, then tick LX Lyrics in File -> Plugins (once)"
 }
 
 # VLC scans <libdir>/vlc/plugins and every directory in $VLC_PLUGIN_PATH.
@@ -1103,19 +995,11 @@ install_player_vlc() {
     fi
 
     conf="$config_home/vlc/vlcrc"
-    local state=""
-    [ "$want_remember_state" -eq 0 ] && state=" lxlyrics-enabled=0"
-    step "Configuring VLC: [lxlyrics] lxlyrics-app-path=$app_path$state"
+    step "Configuring VLC: [lxlyrics] lxlyrics-app-path=$app_path"
     warn_if_running vlc "$conf"
     prepare_config_file "$conf"
     ini_set_key "$conf" "[lxlyrics]" lxlyrics-app-path "$app_path"
-    if [ "$want_remember_state" -eq 0 ]; then
-        ini_set_key "$conf" "[lxlyrics]" lxlyrics-enabled 0
-    fi
     verify_ini_value "$conf" "[lxlyrics]" lxlyrics-app-path "$app_path"
-    if [ "$want_remember_state" -eq 0 ]; then
-        verify_ini_value "$conf" "[lxlyrics]" lxlyrics-enabled 0
-    fi
 
     if [ "$scanned" -eq 1 ]; then
         # The module is where VLC looks, so the extra interface can be enabled
@@ -1145,8 +1029,6 @@ install_player_vlc() {
         fi
         summary_add "" "vlcrc [core] extraintf / [lxlyrics] lxlyrics-app-path"
         next_steps_add vlc "restart VLC: the module loads through [core] extraintf=lxlyrics in vlcrc"
-        next_steps_add "" "the switch and the app path are in Preferences -> All -> Interface -> Main interfaces"
-        next_steps_add "" 'tick "Desktop lyrics (lx-lyrics)" under Extra interface modules, then Save'
     else
         summary_add_path vlc "$dest_dir/liblxlyrics_plugin.so"
         summary_add "" "vlcrc [lxlyrics] lxlyrics-app-path"
@@ -1158,9 +1040,6 @@ install_player_vlc() {
         else
             next_steps_add "" "(VLC scans only its own plugin directory and \$VLC_PLUGIN_PATH)"
         fi
-    fi
-    if [ "$want_remember_state" -eq 0 ]; then
-        next_steps_add "" "lxlyrics-enabled=0 is set: flip it in Preferences -> All -> Interface -> Main interfaces"
     fi
 }
 
@@ -1177,7 +1056,7 @@ app_pending=$copy_pending
 
 # The global-shortcut helper is an optional target (it needs gio-2.0): when the
 # configure step skipped it, the app and every adapter still install and the
-# audacious adapter reports the shortcut as unavailable at runtime.
+# app runs without a shortcut.
 helper_state="installed"
 if [ -e "$APP_DIR/build/$APP_HELPER_BINARY_NAME" ]; then
     if ! copy_file "the global shortcut helper" \
@@ -1190,6 +1069,26 @@ else
     helper_pending=-1
     helper_state="not built (gio-2.0 missing)"
 fi
+
+# The menu entry. Its name is the id the shortcut portal knows the app by.
+install_desktop_entry() {
+    local entry="$data_home/applications/$APP_ID.desktop"
+    copy_file "the app icon" "$APP_DIR/icon.svg" \
+        "$data_home/icons/hicolor/scalable/apps/$APP_ID.svg" 644 || die "$copy_error"
+    step "Installing the menu entry -> $entry"
+    mkdir -p "$(dirname "$entry")" || die "cannot create $(dirname "$entry")"
+    cat > "$entry" <<EOF || die "cannot write $entry"
+[Desktop Entry]
+Type=Application
+Name=LX Lyrics
+Comment=Desktop lyrics for the music player that is playing
+Exec="$app_path"
+Icon=$APP_ID
+Terminal=false
+Categories=AudioVideo;Audio;
+EOF
+}
+install_desktop_entry
 
 # --- Install the requested adapters --------------------------------------------------
 
@@ -1215,6 +1114,7 @@ elif [ "$helper_pending" -eq 0 ]; then
 else
     printf '  %-10s %s\n' "shortcut" "$helper_state"
 fi
+printf '  %-10s %s\n' "menu entry" "$data_home/applications/$APP_ID.desktop"
 if [ "${#summary[@]}" -gt 0 ]; then
     printf '%s\n' "${summary[@]}"
 fi
@@ -1229,6 +1129,10 @@ fi
 if [ "${#next_steps[@]}" -gt 0 ]; then
     printf '\nNext steps:\n'
     printf '%s\n' "${next_steps[@]}"
+fi
+
+if pgrep -x "$APP_BINARY_NAME" >/dev/null 2>&1; then
+    printf '\nLX Lyrics is running: close the music players and quit it from its tray icon to\n  switch to the new version.\n'
 fi
 
 if [ "${#problems[@]}" -gt 0 ]; then

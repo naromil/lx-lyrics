@@ -7,17 +7,21 @@ A port of lx-music-desktop's desktop-lyrics window, split into seven independent
 - **`lyrics-app/`** — a standalone Qt6 / C++23 desktop lyrics display with synchronized line rendering (the port of lx-music's `renderer-lyric` + `lyric-font-player`). It owns lyric acquisition, parsing, selection, and rendering.
 - **`plugins/fooyin/`**, **`plugins/deadbeef/`**, **`plugins/rhythmbox/`**, **`plugins/audacious/`**, **`plugins/quodlibet/`**, **`plugins/vlc/`** — in-process adapters for their players. Each observes playback through the player's native API and supplies playing context to the app.
 
-The app does not know which player drives it; an adapter contains no acquisition, parsing, or display code.
+There is **one app for all players**, with one window, one global shortcut, one tray icon and one set of settings; it follows the player that started playing last. The app treats every player alike; an adapter contains no acquisition, parsing, or display code.
 
 ## Ownership and lifetime
 
 The adapter lives **inside the player's process** (a Fooyin Qt plugin, a DeaDBeeF `DB_misc_t` module, a Rhythmbox libpeas plugin, an Audacious general plugin, a Quod Libet event plugin, a VLC interface module — never a separate process and never a service) and spawns `lx-lyrics-app --player-feed` as its **direct child** (never detached), with the child's stdin and stdout as the protocol pipes: stdin carries host→app JSON lines, stdout carries app→host JSON lines. Stderr carries only free-form logs and an adapter may leave it inherited from the player rather than piping it (Rhythmbox, DeaDBeeF, Audacious, Quod Libet and VLC do; Fooyin pipes the child's stderr and forwards it into the player's log — a piped stderr would have to be drained, since a full pipe blocks the app's logger).
 
+That child is only a relay. It has no window and passes the lines on to the user's one running app over a private Unix socket, starting the app when there is none (`docs/protocol.md` §2).
+
 Consequences:
 
-- The user sees exactly one lyrics-app process, and the lyric window lives and dies with the player: closing the child's stdin (player exit, toggle off) makes the app quit immediately. The app also self-terminates within ~1 s if its parent process dies while the pipe stays open (a getppid() check in `--player-feed`); the startup sweep remains for pre-existing leftovers from older builds or legacy adapters.
-- `close_requested` is the one app→host message that is not a request for data — the user closed the lyric window, so the adapter ends its session and does not respawn.
-- Nothing listens on a port; the pipe pair is private to the parent and its child.
+- Several players can be open at once and still share one lyrics window. When the followed player quits, the window moves to another connected player or hides.
+- The app outlives the player that started it, and stays in the tray until it is quit there. Players that are already open do not start it again; they reconnect if it comes back.
+- An adapter needs no settings, shortcut or show/hide switch. All of those live in the app once instead of six times.
+- The relay self-terminates within ~1 s if its parent process dies while the pipe stays open (a getppid() check); the startup sweep remains for leftovers from older builds.
+- Nothing listens on a network port, and nothing depends on a session service such as MPRIS being there.
 
 ## Components
 
@@ -28,25 +32,26 @@ Consequences:
 - Owns **all selection logic**: lxlrc-vs-lrc choice, extended-lyrics construction (translation/romaji swap), offset handling, and active-line recomputation from `played_time`.
 - Owns **all rendering**: synchronized scrolling, active-line highlight (plain lines switch color as a whole; karaoke `lxlrc` lines fill word by word from the lyric clock, as lx-music's font-player does), colors/fonts/opacity, vertical and horizontal layouts, spectrum visualization, and window management (frameless, always-on-top, lock, hover-hide, etc.).
 - Owns the full settings surface ported from `desktopLyric.*`, persisted in its own config store.
-- Run modes: `--player-feed` (host-driven), `--demo` (self-fed fake track + synthetic spectrum), or an inert window when no flag is given.
+- Owns the one-app wiring: `FeedRelay` (what `--player-feed` runs), `PlayerHub` (every connected player, and which one the window follows), `GlobalHotkey` (runs the `lx-lyrics-hotkey` portal helper) and `TrayMenu`.
+- Run modes: `--player-feed` (the relay an adapter spawns), no flag or `--background` (the app), `--demo` (self-fed fake track + synthetic spectrum).
 
 ### plugins/fooyin / plugins/deadbeef / plugins/rhythmbox
 
 Each adapter:
 
-- Provides the plugin shell for its player (Fooyin `Plugin`/`CorePlugin`/`GuiPlugin`, DeaDBeeF `DB_misc_t`, Rhythmbox `Peas.Activatable`), a session toggle, and a host-UI surface for the app path: Fooyin's Plugins page → LX Lyrics → **Configure** (a `PluginConfigGuiPlugin`/`PluginSettingsProvider` dialog), DeaDBeeF's Preferences → Plugins → LX Lyrics panel (a `configdialog` layout string gtkui renders), Rhythmbox's plugin Preferences dialog (`PeasGtk.Configurable`).
+- Provides the plugin shell for its player (Fooyin `Plugin`/`CorePlugin`/`GuiPlugin`, DeaDBeeF `DB_misc_t`, Rhythmbox `Peas.Activatable`) and nothing else a user would see. The one key it reads, the app's path, is written by `tools/install.sh`.
 - Watches its player's playback API (Fooyin `PlayerController`, DeaDBeeF events + `streamer_get_playing_track_safe`, Rhythmbox `RBShellPlayer` signals) and pushes `set_info`/`set_status`/`set_play`/`set_pause`/`set_stop` lines carrying the file path, metadata, state, and position.
-- Spawns the app as its direct child and strictly parses the two app→host actions (`get_analyser_data_array`, `close_requested`).
+- Spawns the relay as its direct child when the player starts and strictly parses the two app→host actions (`get_analyser_data_array`, `close_requested`).
 - Samples the player's analyser where one exists (Fooyin `VisualisationService`, DeaDBeeF `vis_spectrum_listen2`) and answers `spectrum` requests; Rhythmbox has no analyser API and declares `spectrum: false`.
 - Contains **no** acquisition, lyric parsing, or display logic — it treats lyric strings as opaque and normally sends none at all.
 
 ### plugins/audacious
 
-An Audacious **general plugin** (a `GeneralPlugin`, C++17 glue over a pure POSIX C transport) with no window and no menu item of its own — Audacious' Plugins page is the toggle, and there is no per-user plugin directory. Its one settings surface is the row's settings page (`PluginInfo.prefs`, a declarative `PluginPreferences` holding the app path, the `remember_state` checkbox and an **Open lyrics settings** button that sends `open_settings` to raise the app's own dialog), plus the `PluginInfo.about` information button, offered only while the plugin is enabled. `remember_state` (default `TRUE`) gates the player-start restore, which is the one start with no interface current yet — `start_plugins_two()` starts the general plugins before the interface plugin — so a user enable is never gated: with it off that restore turns the plugin's own enable state off instead of starting a session. `spectrum: true` is real public API, not a guess: a general plugin subclasses the public `Visualizer` class and registers it with `aud_visualizer_add()`, so the host hands it 256 FFT frequencies on its 30 Hz vis timer — and registering it also switches the host's vis runner on for the whole session. Because `aud_drct_*` is documented as not thread-safe, every host call happens on the main thread: the hooks plus a 250 ms `TimerRate::Hz4` timer refresh a mutex-guarded snapshot that the feed's reader thread consumes.
+An Audacious **general plugin** (a `GeneralPlugin`, C++17 glue over a pure POSIX C transport) with no window, menu item or settings page; Audacious' Plugins page turns it on and off, and there is no per-user plugin directory. `spectrum: true` is real public API, not a guess: a general plugin subclasses the public `Visualizer` class and registers it with `aud_visualizer_add()`, so the host hands it 256 FFT frequencies on its 30 Hz vis timer — and registering it also switches the host's vis runner on for the whole session. Because `aud_drct_*` is documented as not thread-safe, every host call happens on the main thread: the hooks plus a 250 ms `TimerRate::Hz4` timer refresh a mutex-guarded snapshot that the feed's reader thread consumes.
 
 ### plugins/quodlibet
 
-A single-module Quod Libet **event plugin** (`EventPlugin`). It spawns the child with `Gio.Subprocess` (stdin/stdout pipes, stdin made non-blocking) and runs entirely on Quod Libet's GTK main loop: the child's stdout is read with one armed async line read at a time, and the pending write queue is capped at `MAX_PENDING_LINES`. Quod Libet exposes no analyser to plugins, so the handshake declares `spectrum: false`; it does have a queryable fullscreen state, so `set_fullscreen` follows every main-window transition. On `close_requested` the adapter turns itself off through the plugin manager (`PluginManager.enable(plugin, False)` + `save()`), so the Plugins-window toggle reads off and nothing respawns.
+A single-module Quod Libet **event plugin** (`EventPlugin`). It spawns the child with `Gio.Subprocess` (stdin/stdout pipes, stdin made non-blocking) and runs entirely on Quod Libet's GTK main loop: the child's stdout is read with one armed async line read at a time, and the pending write queue is capped at `MAX_PENDING_LINES`. Quod Libet exposes no analyser to plugins, so the handshake declares `spectrum: false`; it does have a queryable fullscreen state, so `set_fullscreen` follows every main-window transition.
 
 ### plugins/vlc
 
@@ -68,12 +73,12 @@ Pushing selection logic (e.g. lxlrc-vs-lrc) or container decoding into an adapte
 ## Key decisions
 
 - **Native C++/Qt6** for the app (no Electron) — the ported feature is rewritten as a Qt widget app.
-- **Player-owned adapters, app-owned acquisition** — the adapter lives in the player process and spawns the app as its child, so the window shares the player's lifetime; the app reads the lyrics itself, so every adapter stays thin and the acquisition logic exists exactly once.
+- **One app, thin adapters** — the adapters connect to a single app over its own pipe and socket. MPRIS could have replaced them, but not every system has it and it is not dependable everywhere, and the project does not rely on something external for a connection between its own two halves unless it has to. The app reads the lyrics itself, so every adapter stays thin and the acquisition logic exists exactly once.
 - **Full settings port** — the `desktopLyric.*` key set is carried over verbatim, but the default values are tuned to user preference (enable, isAlwaysOnTop, isAlwaysOnTopLoop, fullscreenHide, width, fontSize, opacity, isZoomActiveLrc deviate from upstream); window positions default to auto (null).
-- **User-tuned behavior deviations** — the close button fades the content out (300 ms, reusing the reference's `#container` opacity-transition idiom) before quitting, where the reference closes the window instantly; and the active lyric line renders at the full configured played color, where the reference's hardcoded `body { opacity: .8 }` dims every pixel to 80%. Non-active lines keep that dimming here (applied per-line as `(opacity/100) × lerp(0.8, 1.0, colorProgress)` instead of a window-wide effect); all other quit paths (stdin EOF / player shutdown, WM close) stay instant like the reference.
+- **User-tuned behavior deviations** — the close button fades the content out (300 ms, reusing the reference's `#container` opacity-transition idiom) before hiding it, where the reference closes the window instantly; and the active lyric line renders at the full configured played color, where the reference's hardcoded `body { opacity: .8 }` dims every pixel to 80%. Non-active lines keep that dimming here (applied per-line as `(opacity/100) × lerp(0.8, 1.0, colorProgress)` instead of a window-wide effect); every other way of hiding it is instant like the reference.
 - **Lyric sources: tags + local `.lrc` (Kugou `.krc` fallback)** — embedded-tag lyrics and sidecar files only; online lyric APIs are deferred.
 - **Spectrum is optional per host** — the analyser stream is part of the protocol, the float→byte conversion is defined in `docs/protocol.md`, and a host without an analyser declares `spectrum: false` (the app then never asks).
-- **Separate app process + pipes** instead of an embedded window — keeps the display host-agnostic and testable, at the cost of a small process.
+- **Separate app process + pipes** instead of an embedded window — keeps the display host-agnostic and testable, at the cost of a small process per player.
 
 ## Status
 
